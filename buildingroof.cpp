@@ -10998,6 +10998,11 @@ BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeo
   return result;
 }
 
+QVector<BuildingRoof::RoofSample> BuildingRoof::upperRoofObservations( const QgsGeometry &geometry, const QVector<RoofSample> &samples )
+{
+  return roofSurfaceObservations( exteriorRing( firstPolygon( geometry ) ), samples );
+}
+
 BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentFlatTopRoofCloud( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples,
                                                                          QVector<RoofSample> *roofSamples )
 {

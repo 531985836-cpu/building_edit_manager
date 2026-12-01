@@ -67,16 +67,23 @@ class RoofInteraction
     void removeLastSketchPoint();
     int selectedRegion() const;
     void updateDeleteRidgeButton();
-    void deleteSelectedRidge();
+    void deleteSelectedRoofShape();
 
     void setDrawing( bool enabled );
     void cancelDraft();
     bool switchRegion( const QgsPointXY &mapPoint );
-    int regionAt( const QgsPointXY &mapPoint ) const;
+    int regionAt( const QgsPointXY &mapPoint, int after = -1, bool includeWhole = true, bool includeOpenings = true ) const;
     void selectRegion( int index );
+    void selectWholeFootprint();
     void deselectRegion();
-    void addRegion( const QgsGeometry &region, bool remainder = false );
+    enum class RegionKind { Drawn, Whole, Remainder };
+    void addRegion( const QgsGeometry &region, RegionKind kind = RegionKind::Drawn );
     void finishRegionSketch( bool allowSplit );
+    bool frustumMode() const;
+    int slopeConnectionUpper( int activeUpper, int activeLower ) const;
+    void setSlopeConnection( bool slope );
+    void setRoofOpening( bool opening );
+    bool initializeFrustum( QVariantList &regions, int index );
     bool editRegionVertex( QgsMapMouseEvent *event );
     bool canMoveRegionVertices() const;
     QgsGeometry activeRegionShape() const;
@@ -86,6 +93,7 @@ class RoofInteraction
     bool modifyRegionVertex( VertexEdit operation, const QgsPointXY &from, QgsPointXY to = {},
                              QVariantList *preview = nullptr );
     RegionPoint regionPoint( QgsMapMouseEvent *event ) const;
+    QVector<RegionPoint> traceSelectedSegment( const RegionPoint &cursor ) const;
     QVector<RegionPoint> traceBoundary( const RegionPoint &from, const RegionPoint &to ) const;
     bool splitRegions( const QgsPolylineXY &vertices );
     void updateRegionBoundaries();

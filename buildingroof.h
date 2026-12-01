@@ -102,5 +102,6 @@ class BuildingRoof
                                                    const RoofSegmentationOptions &options = RoofSegmentationOptions() );
     static RoofPlaneSegmentation segmentFlatTopRoofCloud( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples,
                                                           QVector<RoofSample> *roofSamples = nullptr );
+    static QVector<RoofSample> upperRoofObservations( const QgsGeometry &geometry, const QVector<RoofSample> &samples );
     static RoofPlaneSegmentation segmentRoofPlanesForDebug( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples, bool preserveSmallEndPlanes = false );
 };

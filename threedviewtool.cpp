@@ -42,6 +42,7 @@
 #include <qgsline3dsymbol.h>
 #include <qgsvectorlayer3drenderer.h>
 #include <qgsphongmaterialsettings.h>
+#include <qgssimplelinematerialsettings.h>
 #include <qgs3dtypes.h>
 
 #include <qgsgeometrycollection.h>
@@ -49,6 +50,7 @@
 #include <qgs3dmapcanvas.h>
 #include <qgs3dmapsettings.h>
 #include <qgs3dmapscene.h>
+#include <qgsabstract3dengine.h>
 #include <qgsvector3d.h>
 #include <qgsnullsymbolrenderer.h>
 #include <qgsmarkersymbol.h>
@@ -70,11 +72,14 @@
 #include <Qt3DRender/QBuffer>
 #include <Qt3DRender/QGeometry>
 #include <Qt3DRender/QGeometryRenderer>
+#include <Qt3DRender/QParameter>
 #include <Qt3DExtras/QPhongMaterial>
 
 // ==================== 构造与析构 ====================
 namespace
 {
+  constexpr float BUILDING_WIREFRAME_WIDTH = 2.5f; // 3D screen pixels.
+
   QColor roofSegmentColor( int segmentId, bool accepted )
   {
     if ( !accepted )
@@ -354,7 +359,7 @@ void ThreeDViewTool::ensureWireframeLayer()
 
   std::unique_ptr<QgsLineSymbol> wireframe2DSymbol = QgsLineSymbol::createSimple(
     { { QStringLiteral( "line_color" ), QStringLiteral( "0,0,0,230" ) },
-      { QStringLiteral( "line_width" ), QStringLiteral( "0.65" ) },
+      { QStringLiteral( "line_width" ), QStringLiteral( "0.80" ) },
       { QStringLiteral( "line_joinstyle" ), QStringLiteral( "miter" ) },
       { QStringLiteral( "line_capstyle" ), QStringLiteral( "square" ) } }
   );
@@ -367,13 +372,10 @@ void ThreeDViewTool::ensureWireframeLayer()
   symbol->setAltitudeClamping( Qgis::AltitudeClamping::Absolute );
   symbol->setAltitudeBinding( Qgis::AltitudeBinding::Vertex );
   symbol->setRenderAsSimpleLines( true );
-  symbol->setWidth( 1.8f );
+  symbol->setWidth( BUILDING_WIREFRAME_WIDTH );
 
-  QgsPhongMaterialSettings *material = new QgsPhongMaterialSettings();
+  QgsSimpleLineMaterialSettings *material = new QgsSimpleLineMaterialSettings();
   material->setAmbient( QColor( 20, 20, 20 ) );
-  material->setDiffuse( QColor( 30, 30, 30 ) );
-  material->setSpecular( QColor( 80, 80, 80 ) );
-  material->setOpacity( 1.0 );
   symbol->setMaterialSettings( material );
 
   QgsVectorLayer3DRenderer *renderer = new QgsVectorLayer3DRenderer();
@@ -844,6 +846,24 @@ void ThreeDViewTool::ensurePreviewEntity( Qgs3DMapScene *scene )
   mPreviewMaterial->setSpecular( QColor( 80, 80, 80 ) );
   mPreviewMaterial->setShininess( 18.0f );
 
+  QgsSimpleLineMaterialSettings lineSettings;
+  lineSettings.setAmbient( QColor( 20, 20, 20 ) );
+  mPreviewLineMaterial = lineSettings.toMaterial( QgsMaterialSettingsRenderingTechnique::Lines, QgsMaterialContext() );
+  mPreviewLineMaterial->setParent( mPreviewEntity );
+  // The live entity bypasses the layer renderer that normally sets these shader parameters.
+  for ( Qt3DRender::QParameter *parameter : mPreviewLineMaterial->parameters() )
+  {
+    if ( parameter->name() == QStringLiteral( "THICKNESS" ) )
+      parameter->setValue( BUILDING_WIREFRAME_WIDTH );
+    else if ( parameter->name() == QStringLiteral( "WIN_SCALE" ) )
+    {
+      QgsAbstract3DEngine *engine = scene->engine();
+      const auto updateViewport = [engine, parameter] { parameter->setValue( QSizeF( engine->size() ) ); };
+      connect( engine, &QgsAbstract3DEngine::sizeChanged, parameter, updateViewport );
+      updateViewport();
+    }
+  }
+
   mPreviewEntity->addComponent( mPreviewRenderer );
   mPreviewEntity->addComponent( mPreviewMaterial );
 }
@@ -886,9 +906,12 @@ QVector<float> ThreeDViewTool::previewVertexData( QgsVectorLayer *layer, const Q
       {
         const QgsGeometry geometry = line.geometry();
         const auto a = worldPoint( geometry.vertexAt( 0 ) ), b = worldPoint( geometry.vertexAt( 1 ) );
-        if ( a && b )
+        if ( a && b && *a != *b )
         {
+          // Duplicate the end points to supply adjacency for each independent segment.
           append( *a, up );
+          append( *a, up );
+          append( *b, up );
           append( *b, up );
         }
       }
@@ -944,10 +967,21 @@ bool ThreeDViewTool::renderPreview( QgsVectorLayer *layer, const QgsFeatureIds &
       applyFeature3DUpdate( fid );
   }
 
-  mPreviewRenderer->setPrimitiveType( wireframe ? Qt3DRender::QGeometryRenderer::Lines : Qt3DRender::QGeometryRenderer::Triangles );
-  mPreviewMaterial->setAmbient( wireframe ? QColor( 20, 20, 20 ) : QColor( 90, 70, 35 ) );
-  mPreviewMaterial->setDiffuse( wireframe ? QColor( 25, 25, 25 ) : QColor( 255, 180, 60, 230 ) );
-  mPreviewMaterial->setSpecular( wireframe ? Qt::black : QColor( 80, 80, 80 ) );
+  const auto primitive = wireframe ? Qt3DRender::QGeometryRenderer::LinesAdjacency : Qt3DRender::QGeometryRenderer::Triangles;
+  if ( mPreviewRenderer->primitiveType() != primitive )
+  {
+    if ( wireframe )
+    {
+      mPreviewEntity->removeComponent( mPreviewMaterial );
+      mPreviewEntity->addComponent( mPreviewLineMaterial );
+    }
+    else
+    {
+      mPreviewEntity->removeComponent( mPreviewLineMaterial );
+      mPreviewEntity->addComponent( mPreviewMaterial );
+    }
+    mPreviewRenderer->setPrimitiveType( primitive );
+  }
 
   const QByteArray vertices( reinterpret_cast<const char *>( raw.constData() ), raw.size() * sizeof( float ) );
   const int vertexCount = raw.size() / 6;
@@ -969,6 +1003,7 @@ void ThreeDViewTool::clearPreviewEntity()
   mPreviewPositionAttribute = nullptr;
   mPreviewNormalAttribute = nullptr;
   mPreviewMaterial = nullptr;
+  mPreviewLineMaterial = nullptr;
   mPreviewEntity = nullptr;
   mPreviewFids.clear();
   mRoofPreviewFid = FID_NULL;

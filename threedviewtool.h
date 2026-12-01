@@ -20,6 +20,7 @@ class QgsPointCloudLayer;
 class QgsRasterLayer;
 class Qgs3DMapScene;
 class Qgs3DMapSettings;
+class QgsMaterial;
 class QgisInterface;
 namespace Qt3DCore
 {
@@ -166,4 +167,5 @@ class ThreeDViewTool : public QgsMapTool
     QPointer<Qt3DRender::QAttribute> mPreviewPositionAttribute = nullptr;
     QPointer<Qt3DRender::QAttribute> mPreviewNormalAttribute = nullptr;
     QPointer<Qt3DExtras::QPhongMaterial> mPreviewMaterial = nullptr;
+    QPointer<QgsMaterial> mPreviewLineMaterial = nullptr;
 };

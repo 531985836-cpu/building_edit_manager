@@ -45,7 +45,7 @@
         <item>
          <widget class="QCheckBox" name="drawRegionCheckBox">
           <property name="toolTip">
-           <string>右键选区，按 Esc 或右键点轮廓外退出选区。左键落点，Alt＋左键沿已有边界绘制。选区后滚轮调檐口。</string>
+           <string>Shift＋左键沿用已有边界线段。右键选择绘制区或剩余区，Shift＋右键选择整个建筑轮廓。</string>
           </property>
           <property name="text">
            <string>区域绘制</string>
@@ -115,7 +115,7 @@
        </widget>
       </item>
       <item row="3" column="1">
-       <layout class="QHBoxLayout" name="roofLiftLayout" stretch="1,0">
+       <layout class="QHBoxLayout" name="roofLiftLayout" stretch="1,0,0">
         <item>
          <widget class="QDoubleSpinBox" name="roofLiftHeightSpinBox">
           <property name="toolTip">
@@ -139,6 +139,19 @@
          </widget>
         </item>
         <item>
+         <widget class="QCheckBox" name="slopeConnectionCheckBox">
+          <property name="enabled">
+           <bool>false</bool>
+          </property>
+          <property name="text">
+           <string>坡面连接</string>
+          </property>
+          <property name="toolTip">
+           <string>勾选时用坡面连接高低区域，取消时用垂直面连接。</string>
+          </property>
+         </widget>
+        </item>
+        <item>
          <widget class="QPushButton" name="deleteRidgeButton">
           <property name="enabled">
            <bool>false</bool>
@@ -152,6 +165,19 @@
          </widget>
         </item>
        </layout>
+      </item>
+      <item row="4" column="1">
+       <widget class="QCheckBox" name="roofOpeningCheckBox">
+        <property name="enabled">
+         <bool>false</bool>
+        </property>
+        <property name="text">
+         <string>屋顶开口</string>
+        </property>
+        <property name="toolTip">
+         <string>用水平平台替换选区内的屋面。平台高程可调，边缘按高差接竖面。</string>
+        </property>
+       </widget>
       </item>
      </layout>
     </widget>
