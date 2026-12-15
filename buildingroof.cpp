@@ -1,6 +1,7 @@
 #include "buildingroof.h"
 
 #include <qgsgeometrycollection.h>
+#include <qgsgeos.h>
 #include <qgsexception.h>
 #include <qgslinestring.h>
 #include <qgspolygon.h>
@@ -859,12 +860,15 @@ namespace
     return clusterId;
   }
 
-  double completePlaneDbscanRadius( const QVector<QgsPoint> &points, double extent )
+  double completePlaneDbscanRadius( const QVector<QgsPoint> &points, double extent,
+                                    const std::function<bool()> &canceled = {} )
   {
     QgsSpatialIndex neighborIndex;
     bool indexed = true;
     for ( int i = 0; i < points.size(); ++i )
     {
+      if ( i % 1024 == 0 && canceled && canceled() )
+        return 0.0;
       const QgsPoint &point = points.at( i );
       if ( !neighborIndex.addFeature( i, QgsRectangle( point.x(), point.y(), point.x(), point.y() ) ) )
       {
@@ -876,6 +880,8 @@ namespace
     const int stride = std::max( 1, static_cast<int>( std::ceil( points.size() / 400.0 ) ) );
     for ( int i = 0; i < points.size(); i += stride )
     {
+      if ( canceled && canceled() )
+        return 0.0;
       double nearest[8];
       std::fill( nearest, nearest + 8, std::numeric_limits<double>::max() );
       const auto considerNeighbor = [&]( int j ) {
@@ -916,7 +922,8 @@ namespace
                      std::max( std::max( 0.15, std::min( 0.50, extent * 0.015 ) ), radius ) );
   }
 
-  int assignDbscanClustersSpatial( QVector<ClusterSample> &samples, double eps, int minPts, double verticalTolerance )
+  int assignDbscanClustersSpatial( QVector<ClusterSample> &samples, double eps, int minPts, double verticalTolerance,
+                                   const std::function<bool()> &canceled = {} )
   {
     if ( samples.isEmpty() || eps <= 0.0 )
       return 0;
@@ -933,7 +940,11 @@ namespace
     };
     std::map<std::pair<int, int>, QVector<int>> grid;
     for ( int i = 0; i < samples.size(); ++i )
+    {
+      if ( i % 1024 == 0 && canceled && canceled() )
+        return 0;
       grid[cell( samples.at( i ).point )].append( i );
+    }
 
     auto neighborsOf = [&]( int index ) {
       QVector<int> neighbors;
@@ -965,6 +976,8 @@ namespace
     QVector<unsigned char> queued( samples.size(), 0 );
     for ( int i = 0; i < samples.size(); ++i )
     {
+      if ( i % 256 == 0 && canceled && canceled() )
+        return 0;
       if ( samples.at( i ).visited )
         continue;
       samples[i].visited = true;
@@ -983,6 +996,8 @@ namespace
       }
       for ( int cursor = 0; cursor < queue.size(); ++cursor )
       {
+        if ( cursor % 256 == 0 && canceled && canceled() )
+          return 0;
         const int neighbor = queue.at( cursor );
         if ( !samples.at( neighbor ).visited )
         {
@@ -1008,6 +1023,31 @@ namespace
       ++clusterCount;
     }
     return clusterCount;
+  }
+
+  QVector<QVector<QgsPoint>> horizontalPlaneDbscan( const QVector<QgsPoint> &points, double extent,
+                                                    QVector<QgsPoint> &unclassified,
+                                                    const std::function<bool()> &canceled )
+  {
+    QVector<ClusterSample> samples;
+    samples.reserve( points.size() );
+    for ( const QgsPoint &point : points )
+      samples.append( ClusterSample{ QgsPointXY( point.x(), point.y() ), point.z() } );
+    const double radius = completePlaneDbscanRadius( points, extent, canceled );
+    const double heightTolerance = std::clamp( radius * 0.15 + 0.07, 0.10, 0.16 );
+    const int count = assignDbscanClustersSpatial( samples, radius, 4, heightTolerance, canceled );
+    QVector<QVector<QgsPoint>> components( count );
+    if ( count == 0 )
+      return components;
+    for ( int i = 0; i < samples.size(); ++i )
+    {
+      const int cluster = samples.at( i ).cluster;
+      if ( cluster >= 0 )
+        components[cluster].append( points.at( i ) );
+      else
+        unclassified.append( points.at( i ) );
+    }
+    return components;
   }
 
   QVector<QgsPointXY> largestClusterBox( const QVector<ClusterSample> &samples, int clusterCount, double axisX, double axisY, double normalX, double normalY, double padding )
@@ -3505,15 +3545,7 @@ namespace
     return result;
   }
 
-  struct SpatialRoofPlane
-  {
-    bool success = false;
-    QgsPoint origin;
-    double normal[3] = { 0.0, 0.0, 1.0 };
-    double rmse = 0.0;
-    double majorSpread = 0.0;
-    double minorSpread = 0.0;
-  };
+  using SpatialRoofPlane = BuildingRoof::SpatialRoofPlane;
 
   double spatialRoofPlaneResidual( const SpatialRoofPlane &plane, const QgsPoint &point )
   {
@@ -3599,7 +3631,8 @@ namespace
   }
 
   bool extractSpatialRansacRoofPlane( const QVector<QgsPoint> &points, int minimumInliers, double threshold,
-                                     bool horizontalOnly, SpatialRoofPlane &plane, QVector<QgsPoint> &inliers )
+                                     double minimumUpwardNormal, bool horizontalOnly, SpatialRoofPlane &plane, QVector<QgsPoint> &inliers,
+                                     const std::function<bool()> &canceled )
   {
     if ( points.size() < std::max( 3, minimumInliers ) )
       return false;
@@ -3611,10 +3644,17 @@ namespace
     int bestCount = 0;
     SpatialRoofPlane bestCandidate;
     double bestError = std::numeric_limits<double>::max();
+    int bestWideCount = 0;
+    double bestWideError = std::numeric_limits<double>::max();
+    SpatialRoofPlane wideCandidate;
+    const bool refineRoofSupport = minimumUpwardNormal > 0.0;
+    const double wideTolerance = 1.55 * threshold;
     const int iterations = horizontalOnly ? 700 : 520;
-    const double horizontalNormal = 1.0 / std::sqrt( 1.0 + 0.15 * 0.15 );
+    const double normalLimit = horizontalOnly ? 1.0 / std::sqrt( 1.0 + 0.15 * 0.15 ) : minimumUpwardNormal;
     for ( int iteration = 0; iteration < iterations; ++iteration )
     {
+      if ( iteration % 8 == 0 && canceled && canceled() )
+        return false;
       const int a = nextIndex();
       const int b = nextIndex();
       const int c = nextIndex();
@@ -3634,10 +3674,11 @@ namespace
         continue;
       for ( double &value : candidate.normal )
         value /= length;
-      if ( horizontalOnly && std::fabs( candidate.normal[2] ) < horizontalNormal )
+      if ( std::abs( candidate.normal[2] ) < normalLimit )
         continue;
       int supportCount = 0;
-      double error = 0.0;
+      double error = 0.0, wideError = 0.0;
+      int wideCount = 0;
       int remainingPoints = points.size();
       for ( const QgsPoint &point : points )
       {
@@ -3648,7 +3689,12 @@ namespace
           ++supportCount;
           error += residual * residual;
         }
-        if ( supportCount + remainingPoints < bestCount )
+        if ( refineRoofSupport && residual <= wideTolerance )
+        {
+          ++wideCount;
+          wideError += residual * residual;
+        }
+        if ( supportCount + remainingPoints < bestCount && ( !refineRoofSupport || wideCount + remainingPoints < bestWideCount ) )
           break;
       }
       if ( supportCount >= minimumInliers && ( supportCount > bestCount
@@ -3658,6 +3704,46 @@ namespace
         bestCandidate = candidate;
         bestError = error;
       }
+      if ( refineRoofSupport && wideCount >= minimumInliers && ( wideCount > bestWideCount || ( wideCount == bestWideCount && wideError < bestWideError ) ) )
+      {
+        bestWideCount = wideCount;
+        wideCandidate = candidate;
+        bestWideError = wideError;
+      }
+    }
+    if ( refineRoofSupport && bestWideCount >= minimumInliers )
+    {
+      // Noisy triplets can lie on one side of a steep roof. Refit the broad
+      // candidate, then score it again using the original perpendicular limit.
+      const auto reevaluate = [&]( const SpatialRoofPlane &seed ) {
+        QVector<QgsPoint> wide;
+        for ( const auto &point : points )
+          if ( spatialRoofPlaneResidual( seed, point ) <= wideTolerance )
+            wide.append( point );
+        const auto fitted = fitSpatialRoofPlane( wide );
+        if ( !fitted.success || fitted.normal[2] < normalLimit )
+          return;
+        int count = 0;
+        double error = 0.0;
+        for ( const auto &point : points )
+        {
+          const double residual = spatialRoofPlaneResidual( fitted, point );
+          if ( residual <= threshold )
+          {
+            ++count;
+            error += residual * residual;
+          }
+        }
+        if ( count > bestCount || ( count == bestCount && error < bestError ) )
+        {
+          bestCount = count;
+          bestCandidate = fitted;
+          bestError = error;
+        }
+      };
+      if ( bestCount >= minimumInliers )
+        reevaluate( bestCandidate );
+      reevaluate( wideCandidate );
     }
     if ( bestCount < minimumInliers )
       return false;
@@ -3669,7 +3755,7 @@ namespace
     for ( int iteration = 0; iteration < 2; ++iteration )
     {
       plane = fitSpatialRoofPlane( best );
-      if ( !plane.success || ( horizontalOnly && std::fabs( plane.normal[2] ) < horizontalNormal ) )
+      if ( !plane.success || plane.normal[2] < normalLimit )
         return false;
       QVector<QgsPoint> refined;
       for ( const QgsPoint &point : points )
@@ -3681,11 +3767,12 @@ namespace
     }
     plane = fitSpatialRoofPlane( best );
     inliers = best;
-    return plane.success && ( !horizontalOnly || std::fabs( plane.normal[2] ) >= horizontalNormal );
+    return plane.success && plane.normal[2] >= normalLimit;
   }
 
   bool extractRansacRoofPlane( const QVector<QgsPoint> &points, int minimumInliers, LeastSquaresRoofPlane &plane, QVector<QgsPoint> &inliers,
-                               bool horizontalOnly = false, double residualThreshold = 0.0 )
+                               bool horizontalOnly, double residualThreshold, double maximumSlope,
+                               const std::function<bool()> &canceled )
   {
     plane = LeastSquaresRoofPlane();
     inliers.clear();
@@ -3693,6 +3780,7 @@ namespace
       return false;
 
     const double threshold = residualThreshold > 0.0 ? residualThreshold : robustPlaneThreshold( points );
+    const double slopeLimit = horizontalOnly ? 0.15 : maximumSlope;
     const int iterations = horizontalOnly ? 700 : ( points.size() > 200 ? 520 : 320 );
     quint32 state = 2166136261u ^ static_cast<quint32>( points.size() * 16777619u );
     auto nextIndex = [&state, &points]() -> int {
@@ -3705,6 +3793,8 @@ namespace
     double bestMeanError = std::numeric_limits<double>::max();
     for ( int iteration = 0; iteration < iterations; ++iteration )
     {
+      if ( iteration % 8 == 0 && canceled && canceled() )
+        return false;
       const int firstIndex = nextIndex();
       int secondIndex = nextIndex();
       int thirdIndex = nextIndex();
@@ -3720,7 +3810,7 @@ namespace
         continue;
 
       const double slope = std::hypot( candidate.a, candidate.b );
-      if ( !std::isfinite( slope ) || slope > ( horizontalOnly ? 0.15 : 5.0 ) )
+      if ( !std::isfinite( slope ) || slope > slopeLimit )
         continue;
 
       int candidateInlierCount = 0;
@@ -10842,13 +10932,22 @@ namespace
 
 }
 
+BuildingRoof::SpatialRoofPlane BuildingRoof::fitLocalRoofPlane( const QVector<QgsPoint> &points )
+{
+  return fitSpatialRoofPlane( points );
+}
+
 BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples,
-                                                                    const RoofSegmentationOptions &options )
+                                                                    const RoofSegmentationOptions &options, const std::function<bool()> &canceled )
 {
   RoofPlaneSegmentation result;
   const QVector<QgsPointXY> ring = exteriorRing( firstPolygon( buildingGeometry ) );
-  if ( ring.size() < 3 || pointCloudSamples.size() < 24 )
+  const int minimumObservations = options.keepAllPlaneComponents ? std::max( 3, options.minimumInlierCount ) : 24;
+  if ( ring.size() < 3 || pointCloudSamples.size() < minimumObservations )
     return result;
+  QgsGeos footprint( options.keepAllPlaneComponents ? buildingGeometry.constGet() : nullptr );
+  if ( options.keepAllPlaneComponents )
+    footprint.prepareGeometry();
 
   QVector<QgsPoint> insidePoints;
   QVector<double> insideHeights;
@@ -10858,12 +10957,13 @@ BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeo
   {
     const QgsPoint &point = sample.point;
     if ( !std::isfinite( point.x() ) || !std::isfinite( point.y() ) || !std::isfinite( point.z() )
-         || point.z() < 0.0 || !pointInRing( ring, QgsPointXY( point.x(), point.y() ) ) )
+         || ( !options.allowNegativeElevations && point.z() < 0.0 )
+         || !( options.keepAllPlaneComponents ? footprint.intersects( &point ) : pointInRing( ring, QgsPointXY( point.x(), point.y() ) ) ) )
       continue;
     insidePoints.append( point );
     insideHeights.append( point.z() );
   }
-  if ( insidePoints.size() < 24 )
+  if ( insidePoints.size() < minimumObservations )
     return result;
 
   QVector<QgsPoint> roofPoints;
@@ -10893,43 +10993,61 @@ BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeo
   {
     roofPoints = insidePoints;
   }
-  if ( roofPoints.size() < 24 )
+  if ( roofPoints.size() < minimumObservations )
   {
     result.unclassifiedPoints = insidePoints;
     return result;
   }
 
-  const double footprintArea = std::max( 1e-8, std::fabs( buildingGeometry.area() ) );
-  const double extent = std::max( 1e-8, ringExtentSize( ring ) );
-  const double estimatedSpacing = std::sqrt( footprintArea / std::max( 1, roofPoints.size() ) );
-  const double cellSize = std::max( extent * 0.0125, std::min( extent * 0.04, estimatedSpacing * 0.90 ) );
   const QgsRectangle bounds = buildingGeometry.boundingBox();
+  const double footprintArea = std::max( 1e-8, std::fabs( buildingGeometry.area() ) );
+  const double extent = std::max( 1e-8, options.keepAllPlaneComponents ? std::max( bounds.width(), bounds.height() ) : ringExtentSize( ring ) );
+  const double estimatedSpacing = std::sqrt( footprintArea / std::max( 1, roofPoints.size() ) );
+  const double cellSize = options.keepAllPlaneComponents ? std::clamp( 1.55 * estimatedSpacing, 0.10, 0.70 )
+                                                        : std::max( extent * 0.0125, std::min( extent * 0.04, estimatedSpacing * 0.90 ) );
   QVector<QgsPoint> remainingPoints = roofPoints;
   const double supportWidth = std::max( 0.20, std::min( 0.75, extent * 0.015 ) );
   const int densitySupport = static_cast<int>( std::ceil( supportWidth * supportWidth / ( estimatedSpacing * estimatedSpacing ) ) );
-  const int minimumSupport = std::max( std::max( 12, options.minimumInlierCount ), densitySupport );
+  const int minimumSupport = options.keepAllPlaneComponents ? minimumObservations : std::max( std::max( 12, options.minimumInlierCount ), densitySupport );
+  const double maximumSlope = options.keepAllPlaneComponents ? 3.73 : 5.0;
+  const bool useSpatialPlanes = options.allowVerticalPlanes || options.useOrthogonalRoofDistance;
+  const double minimumUpwardNormal = options.allowVerticalPlanes ? 0.0 : 1.0 / std::hypot( 1.0, maximumSlope );
   for ( int segmentIndex = 0; ( options.maximumPlanes <= 0 || segmentIndex < options.maximumPlanes )
                              && remainingPoints.size() >= minimumSupport; ++segmentIndex )
   {
+    if ( canceled && canceled() )
+      return result;
     const int minimumInliers = std::max( minimumSupport, static_cast<int>( std::ceil( remainingPoints.size() * options.minimumInlierFraction ) ) );
     LeastSquaresRoofPlane plane;
     SpatialRoofPlane spatialPlane;
     QVector<QgsPoint> planePoints;
     const double residualThreshold = options.planeResidualThreshold > 0.0 ? options.planeResidualThreshold : robustPlaneThreshold( remainingPoints );
-    const bool extracted = options.allowVerticalPlanes
-                             ? extractSpatialRansacRoofPlane( remainingPoints, minimumInliers, residualThreshold, options.horizontalOnly, spatialPlane, planePoints )
-                             : extractRansacRoofPlane( remainingPoints, minimumInliers, plane, planePoints, options.horizontalOnly, options.planeResidualThreshold );
+    const bool extracted = useSpatialPlanes
+                             ? extractSpatialRansacRoofPlane( remainingPoints, minimumInliers, residualThreshold, minimumUpwardNormal,
+                                                              options.horizontalOnly, spatialPlane, planePoints, canceled )
+                             : extractRansacRoofPlane( remainingPoints, minimumInliers, plane, planePoints, options.horizontalOnly,
+                                                       options.planeResidualThreshold, maximumSlope, canceled );
     if ( !extracted )
       break;
 
-    const bool reliable = options.allowVerticalPlanes
+    const bool reliable = options.keepAllPlaneComponents
+                            ? ( useSpatialPlanes ? spatialPlane.success : plane.success && std::hypot( plane.a, plane.b ) <= maximumSlope )
+                            : useSpatialPlanes
                             ? spatialPlane.success && spatialPlane.rmse <= residualThreshold
                               && spatialPlane.majorSpread >= supportWidth * 0.50 && spatialPlane.minorSpread >= supportWidth * 0.10
                             : plane.success && plane.rmse <= robustPlaneThreshold( planePoints )
                               && roofPlaneHasSpatialSupport( planePoints, supportWidth );
     QVector<QVector<QgsPoint>> connectedComponents;
     if ( reliable && options.splitConnectedComponents )
-      connectedComponents = projectedPointComponents( planePoints, cellSize, bounds.xMinimum(), bounds.yMinimum() );
+    {
+      if ( options.horizontalOnly && options.useHeightAwareDbscan )
+        connectedComponents = horizontalPlaneDbscan( planePoints, extent, result.unclassifiedPoints, canceled );
+      if ( canceled && canceled() )
+        return result;
+      // Keep fitted fragments available when density clustering finds no connected components.
+      if ( connectedComponents.isEmpty() )
+        connectedComponents = projectedPointComponents( planePoints, cellSize, bounds.xMinimum(), bounds.yMinimum() );
+    }
     else if ( reliable )
       connectedComponents.append( planePoints );
 
@@ -10941,11 +11059,12 @@ BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeo
     {
       RoofPlaneSegment segment;
       segment.id = segmentIndex + 1;
-      if ( options.allowVerticalPlanes )
+      if ( useSpatialPlanes )
       {
         segment.normalX = spatialPlane.normal[0];
         segment.normalY = spatialPlane.normal[1];
         segment.normalZ = spatialPlane.normal[2];
+        segment.planeOrigin = spatialPlane.origin;
       }
       else
       {
@@ -10953,26 +11072,34 @@ BuildingRoof::RoofPlaneSegmentation BuildingRoof::segmentRoofCloud( const QgsGeo
         segment.normalX = -plane.a / length;
         segment.normalY = -plane.b / length;
         segment.normalZ = 1.0 / length;
+        const QgsPoint &point = planePoints.first();
+        segment.planeOrigin = QgsPoint( point.x(), point.y(), plane.a * point.x() + plane.b * point.y() + plane.c );
       }
-      segment.points = connectedComponents.first();
-      segment.projectedAreaRatio = std::min( 1.0, pointSetProjectedArea( segment.points, cellSize, bounds.xMinimum(), bounds.yMinimum() ) / footprintArea );
-      segment.meetsAreaReference = segment.projectedAreaRatio >= options.areaReferenceRatio;
-      result.segments.append( segment );
-
-      QVector<QgsPoint> disconnectedPoints;
-      for ( int componentIndex = 1; componentIndex < connectedComponents.size(); ++componentIndex )
-        disconnectedPoints += connectedComponents.at( componentIndex );
-      if ( !disconnectedPoints.isEmpty() )
+      if ( options.keepAllPlaneComponents )
       {
-        RoofPlaneSegment disconnectedSegment;
-        disconnectedSegment.id = segment.id;
-        disconnectedSegment.normalX = segment.normalX;
-        disconnectedSegment.normalY = segment.normalY;
-        disconnectedSegment.normalZ = segment.normalZ;
-        disconnectedSegment.meetsAreaReference = false;
-        disconnectedSegment.points = disconnectedPoints;
-        disconnectedSegment.projectedAreaRatio = std::min( 1.0, pointSetProjectedArea( disconnectedPoints, cellSize, bounds.xMinimum(), bounds.yMinimum() ) / footprintArea );
-        result.segments.append( disconnectedSegment );
+        for ( QVector<QgsPoint> &component : connectedComponents )
+        {
+          segment.points = std::move( component );
+          result.segments.append( segment );
+        }
+      }
+      else
+      {
+        segment.points = connectedComponents.first();
+        segment.projectedAreaRatio = std::min( 1.0, pointSetProjectedArea( segment.points, cellSize, bounds.xMinimum(), bounds.yMinimum() ) / footprintArea );
+        segment.meetsAreaReference = segment.projectedAreaRatio >= options.areaReferenceRatio;
+        result.segments.append( segment );
+
+        QVector<QgsPoint> disconnectedPoints;
+        for ( int componentIndex = 1; componentIndex < connectedComponents.size(); ++componentIndex )
+          disconnectedPoints += connectedComponents.at( componentIndex );
+        if ( !disconnectedPoints.isEmpty() )
+        {
+          segment.meetsAreaReference = false;
+          segment.points = std::move( disconnectedPoints );
+          segment.projectedAreaRatio = std::min( 1.0, pointSetProjectedArea( segment.points, cellSize, bounds.xMinimum(), bounds.yMinimum() ) / footprintArea );
+          result.segments.append( segment );
+        }
       }
     }
 

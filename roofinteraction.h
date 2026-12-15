@@ -1,9 +1,11 @@
 #pragma once
 
 #include "roofmodelsettings.h"
+#include "roofregions.h"
 
 #include <QPointer>
 #include <QPoint>
+#include <QSet>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,11 +27,15 @@ class RoofInteraction
     ~RoofInteraction();
 
     void load( QgsVectorLayer *layer, const QgsFeature &building, const RoofModelSettings::Selection &saved );
+    void setDetectedRegions( const QVector<RoofRegions::Region> &regions );
+    void setRegionBoundariesVisible( bool visible );
     void reset();
     void clearRegions();
     void addToSelection( RoofModelSettings::Selection &selection ) const;
+    void addDetectedRegionsToSelection( RoofModelSettings::Selection &selection ) const;
     bool addDragToSelection( RoofModelSettings::Selection &selection );
     bool hasRegions() const { return !mRegions.isEmpty(); }
+    bool hasDetectedRegions() const { return !mDetectedRegions.isEmpty(); }
     bool hasSelectedRegion() const { return mAdjustingRegionIndex >= 0; }
     bool hasBuilding() const;
     bool hasUnfinishedEdit() const;
@@ -44,6 +50,7 @@ class RoofInteraction
     void undo();
     bool cancelDrag();
 
+    static BuildingRoof::MeshResult buildFootprintPreview( const QgsGeometry &geometry, double height );
     static BuildingRoof::MeshResult build( const QgsGeometry &geometry,
                                            const RoofModelSettings::Selection &selection );
 
@@ -58,6 +65,7 @@ class RoofInteraction
     struct UndoState
     {
       QVariantList regions;
+      QSet<QString> dismissedDetectedRegions;
       int selectedRegion = -1;
       bool ridgeSelected = false;
     };
@@ -72,11 +80,14 @@ class RoofInteraction
     void setDrawing( bool enabled );
     void cancelDraft();
     bool switchRegion( const QgsPointXY &mapPoint );
-    int regionAt( const QgsPointXY &mapPoint, int after = -1, bool includeWhole = true, bool includeOpenings = true ) const;
+    int regionAt( const QgsPointXY &mapPoint, int after = -1, bool includeWhole = true, bool includeOpenings = true, bool includeRemainder = true ) const;
+    enum class DetectedRegionHit { Surface, LocalSurface, WholeFootprint };
+    int adoptDetectedRegion( const QgsGeometry &point, DetectedRegionHit hit = DetectedRegionHit::Surface, double snapPixels = 0.0 );
+    bool isDismissedDetectedRegion( const QVariantMap &region ) const;
     void selectRegion( int index );
     void selectWholeFootprint();
     void deselectRegion();
-    enum class RegionKind { Drawn, Whole, Remainder };
+    enum class RegionKind { Drawn, Whole };
     void addRegion( const QgsGeometry &region, RegionKind kind = RegionKind::Drawn );
     void finishRegionSketch( bool allowSplit );
     bool frustumMode() const;
@@ -91,11 +102,13 @@ class RoofInteraction
     std::optional<QgsPointXY> regionEdgeAt( const QgsGeometry &shape, const QgsPointXY &mapPoint ) const;
     enum class VertexEdit { Move, Insert, Remove };
     bool modifyRegionVertex( VertexEdit operation, const QgsPointXY &from, QgsPointXY to = {},
-                             QVariantList *preview = nullptr );
+                             QVariantList *preview = nullptr, QString *failure = nullptr );
+    QgsPointXY regionDragTarget( QgsMapMouseEvent *event, const QgsPointXY &from ) const;
     RegionPoint regionPoint( QgsMapMouseEvent *event ) const;
     QVector<RegionPoint> traceSelectedSegment( const RegionPoint &cursor ) const;
     QVector<RegionPoint> traceBoundary( const RegionPoint &from, const RegionPoint &to ) const;
     bool splitRegions( const QgsPolylineXY &vertices );
+    void updateInteriorRegions();
     void updateRegionBoundaries();
     void highlightBoundary( int vertex );
     void updateOutline( const QgsPointXY *cursor = nullptr, const QVector<RegionPoint> &trace = {} );
@@ -143,6 +156,10 @@ class RoofInteraction
     QgsGeometry mMapRegionBoundary;
     QgsMultiPolylineXY mBoundaryPaths;
     QVariantList mRegions;
+    QVariantList mDetectedRegions;
+    QVariantList mInteriorRegions;
+    QSet<QString> mDismissedDetectedRegions;
+    bool mRegionBoundariesVisible = true;
     QVector<UndoState> mUndoHistory;
     bool mHadSavedRegions = false;
     QVector<RegionPoint> mVertices;

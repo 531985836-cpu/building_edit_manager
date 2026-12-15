@@ -8,6 +8,7 @@
 #include <QString>
 #include <QVector>
 #include <array>
+#include <functional>
 
 class BuildingRoof
 {
@@ -24,6 +25,18 @@ class BuildingRoof
     {
       QgsPoint point;
     };
+
+    struct SpatialRoofPlane
+    {
+      bool success = false;
+      QgsPoint origin;
+      double normal[3] = { 0.0, 0.0, 1.0 };
+      double rmse = 0.0;
+      double majorSpread = 0.0;
+      double minorSpread = 0.0;
+    };
+
+    static SpatialRoofPlane fitLocalRoofPlane( const QVector<QgsPoint> &points );
 
     struct Mesh
     {
@@ -67,6 +80,7 @@ class BuildingRoof
       double normalX = 0.0;
       double normalY = 0.0;
       double normalZ = 1.0;
+      QgsPoint planeOrigin;
       QVector<QgsPoint> points;
     };
 
@@ -87,6 +101,10 @@ class BuildingRoof
       double minimumInlierFraction = 0.0;
       double planeResidualThreshold = 0.0;
       int maximumPlanes = 0; // Zero means no plane-count limit.
+      bool keepAllPlaneComponents = false; // Use fit support only and return each connected component separately.
+      bool allowNegativeElevations = false;
+      bool useHeightAwareDbscan = false;
+      bool useOrthogonalRoofDistance = false; // Use perpendicular residuals while limiting the fit to roof slopes.
     };
 
     // Automatic roof builders use only marker types/counts; input marker coordinates are ignored.
@@ -99,7 +117,8 @@ class BuildingRoof
     static MeshResult buildRoofPrismMesh( const QgsGeometry &buildingGeometry, double buildingHeight, const QList<RoofPoint> &roofPoints, const QVector<RoofSample> &pointCloudSamples );
     static QVector<RoofPlanePatch> bentGabledSurface( const QgsGeometry &footprint, const QgsPolylineXY &ridge );
     static RoofPlaneSegmentation segmentRoofCloud( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples,
-                                                   const RoofSegmentationOptions &options = RoofSegmentationOptions() );
+                                                   const RoofSegmentationOptions &options = RoofSegmentationOptions(),
+                                                   const std::function<bool()> &canceled = {} );
     static RoofPlaneSegmentation segmentFlatTopRoofCloud( const QgsGeometry &buildingGeometry, const QVector<RoofSample> &pointCloudSamples,
                                                           QVector<RoofSample> *roofSamples = nullptr );
     static QVector<RoofSample> upperRoofObservations( const QgsGeometry &geometry, const QVector<RoofSample> &samples );

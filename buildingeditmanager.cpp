@@ -12,7 +12,7 @@
 static const QString sName = QObject::tr( "Building Edit Manager" );
 static const QString sDescription = QObject::tr( "Building editing tools" );
 static const QString sCategory = QObject::tr( "Edit Tools" );
-static const QString sPluginVersion = QObject::tr( "Version 1.3.1" );
+static const QString sPluginVersion = QObject::tr( "Version 1.4.0" );
 static const QgisPlugin::PluginType sPluginType = QgisPlugin::UI;
 static const QString sPluginIcon = QStringLiteral( "" );
 
@@ -326,6 +326,8 @@ void BuildingEditManager::activateRoofEdit( bool checked )
     if ( mCreateToolAction && mCreateToolAction->isChecked() )
       mCreateToolAction->setChecked( false );
 
+    if ( !mThreeDViewTool )
+      mThreeDViewTool = new ThreeDViewTool( mIface->mapCanvas(), mIface );
     if ( !mRoofEditTool )
       mRoofEditTool = new RoofEditTool( mIface->mapCanvas(), mIface );
 

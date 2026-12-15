@@ -5,13 +5,18 @@
 #include <QPointer>
 #include <QWidget>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "roofmodelsettings.h"
+#include "roofregions.h"
 #include "ui_roofedit.h"
 
 class QgisInterface;
 class QgsMapCanvas;
 class QgsPointCloudLayer;
+class QgsRubberBand;
+class QgsTask;
 class QgsVectorLayer;
 class QTimer;
 class RoofInteraction;
@@ -43,11 +48,17 @@ class RoofEditTool : public QgsMapTool
     bool isCandidateBuildingLayer( QgsVectorLayer *layer ) const;
     void refreshPointCloudCombo();
     void hideLegacyPointLayers();
-    bool selectBuildingAt( const QgsPointXY &point );
+    enum class BuildingHit { Miss, Current, Changed };
+    BuildingHit selectBuildingAt( const QgsPointXY &point );
     void loadRoofSelection();
+    void startAutomaticRegions();
+    void cancelAutomaticRegions();
+    bool showingRegionDiagnostics() const;
+    void updateRegionDiagnostics();
     RoofModelSettings::Selection currentSelection() const;
     void scheduleRoofPreview();
     void scheduleDragPreview();
+    void showBuildingPreview();
     void previewRoofSelection();
     void clearRoofPreview();
     void deleteRoofModel();
@@ -65,6 +76,12 @@ class RoofEditTool : public QgsMapTool
     QPointer<QgsVectorLayer> mActiveLayer;
     QgsFeature mCurrentBuilding;
     QTimer *mRoofPreviewTimer = nullptr;
+    QPointer<QgsTask> mRegionTask;
+    QMetaObject::Connection mRegionIndexConnection;
+    std::optional<RoofRegions::Diagnostics> mRegionDiagnostics;
+    QgsCoordinateReferenceSystem mRegionDiagnosticsCrs;
+    std::vector<std::unique_ptr<QgsRubberBand>> mRegionDiagnosticBands;
     bool mLiveRoofPreview = false;
+    QString mRoofPreviewError;
     RoofAccuracy::Controller *mAccuracy = nullptr;
 };

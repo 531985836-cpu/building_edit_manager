@@ -14,15 +14,18 @@
 #include <qgsrubberband.h>
 
 #include <QApplication>
+#include <QHash>
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QMouseEvent>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QWheelEvent>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -54,16 +57,26 @@ namespace
              { QStringLiteral( "height" ), altitude } };
   }
 
-  QgsGeometry storedGeometry( const QVariantMap &region, const QString &key )
+  QgsGeometry geometryFromValue( const QString &value )
   {
     QgsGeometry geometry;
-    geometry.fromWkb( QByteArray::fromBase64( region.value( key ).toString().toLatin1() ) );
+    geometry.fromWkb( QByteArray::fromBase64( value.toLatin1() ) );
     return geometry;
+  }
+
+  QgsGeometry storedGeometry( const QVariantMap &region, const QString &key )
+  {
+    return geometryFromValue( region.value( key ).toString() );
   }
 
   QgsGeometry regionGeometry( const QVariantMap &region )
   {
     return storedGeometry( region, QStringLiteral( "wkb" ) );
+  }
+
+  bool sameRegionGeometry( const QgsGeometry &a, const QgsGeometry &b )
+  {
+    return a.boundingBox() == b.boundingBox() && a.isGeosEqual( b );
   }
 
   std::optional<QgsGeometry> uncoveredRegion( QgsGeometry area, const QVariantList &regions )
@@ -204,6 +217,36 @@ namespace
     return std::max( tolerance * tolerance, geometry.area() * 1e-9 );
   }
 
+  QgsGeometry regionInteriorRing( const QgsGeometry &region, const QgsVertexId &vertex )
+  {
+    if ( vertex.ring <= 0 )
+      return {};
+    const QgsPolygonXY part = region.isMultipart() ? region.asMultiPolygon().at( vertex.part ) : region.asPolygon();
+    return QgsGeometry::fromPolygonXY( { part.at( vertex.ring ) } );
+  }
+
+  QgsGeometry repairEditedRegion( const QgsGeometry &edited, const QgsGeometry &original, double minimumArea )
+  {
+    QgsGeometry repaired;
+    try
+    {
+      // Treat the existing shells as filled areas and the interior rings as cutouts,
+      // including when a cutout now crosses a shell edge.
+      repaired = polygonalPart( edited.makeValid( Qgis::MakeValidMethod::Structure ) );
+    }
+    catch ( const QgsNotSupportedException & )
+    {
+      return {};
+    }
+    QVector<QgsGeometry> retained;
+    for ( const QgsGeometry &part : repaired.asGeometryCollection() )
+    {
+      if ( part.area() > minimumArea && original.intersection( part ).area() > minimumArea )
+        retained.append( part );
+    }
+    return polygonalPart( QgsGeometry::collectGeometry( retained ) );
+  }
+
   RoofType ridgeTypeForGeometry( const QgsGeometry &outline, const QgsPolylineXY &ridge )
   {
     if ( ridge.size() == 3 )
@@ -261,34 +304,50 @@ namespace
     mesh.indices << offset << offset + 1 << offset + 2;
   }
 
-  bool appendSurface( BuildingRoof::Mesh &mesh, const QgsGeometry &geometry, double height, bool up,
-                      const RoofFacet *facet = nullptr )
+  bool appendSurface( BuildingRoof::Mesh &mesh, const QgsGeometry &geometry, bool up,
+                      const std::function<double( const QgsPointXY & )> &heightAt )
   {
-    const QgsGeometry triangles = geometry.constrainedDelaunayTriangulation();
-    double triangulatedArea = 0.0;
-    const double minimumAltitude = 2.0 * geometryTolerance( geometry );
-    for ( const QgsGeometry &triangle : triangles.asGeometryCollection() )
+    for ( const QgsGeometry &part : geometry.asGeometryCollection() )
     {
-      const QgsPolygonXY polygon = triangle.asPolygon();
-      if ( polygon.isEmpty() || polygon.first().size() != 4 )
-        continue;
-      const QgsPolylineXY &ring = polygon.first();
-      const double signedArea = cross( ring[0], ring[1], ring[2] );
-      const double longestEdge = std::max( { ring[0].distance( ring[1] ), ring[1].distance( ring[2] ), ring[2].distance( ring[0] ) } );
-      // Drop near-collinear clipping artefacts without discarding real triangles by the area of the whole roof.
-      if ( !std::isfinite( signedArea ) || std::abs( signedArea ) <= minimumAltitude * longestEdge )
-        continue;
-      triangulatedArea += 0.5 * std::abs( signedArea );
-      const auto lift = [height, facet]( const QgsPointXY &p ) { return QgsPoint( p.x(), p.y(), facet ? facet->heightAt( p ) : height ); };
-      const QgsPoint a = lift( ring[0] );
-      const QgsPoint b = lift( ring[1] );
-      const QgsPoint c = lift( ring[2] );
-      if ( ( signedArea > 0.0 ) == up )
-        appendTriangle( mesh, a, b, c );
-      else
-        appendTriangle( mesh, a, c, b );
+      // Work near the origin so projected coordinates do not introduce
+      // cancellation when comparing the area of a narrow clipped part.
+      const QgsPointXY origin( part.vertexAt( 0 ) );
+      QgsGeometry local = part;
+      if ( local.translate( -origin.x(), -origin.y() ) != Qgis::GeometryOperationResult::Success )
+        return false;
+      const QgsGeometry triangles = local.constrainedDelaunayTriangulation();
+      double triangulatedArea = 0.0;
+      for ( const QgsGeometry &triangle : triangles.asGeometryCollection() )
+      {
+        const QgsPolygonXY polygon = triangle.asPolygon();
+        if ( polygon.isEmpty() || polygon.first().size() != 4 )
+          continue;
+        const QgsPolylineXY &ring = polygon.first();
+        const double signedArea = cross( ring[0], ring[1], ring[2] );
+        if ( !std::isfinite( signedArea ) || signedArea == 0.0 )
+          continue;
+        triangulatedArea += 0.5 * std::abs( signedArea );
+        const auto lift = [&heightAt, &origin]( const QgsPointXY &p ) {
+          const QgsPointXY point( p.x() + origin.x(), p.y() + origin.y() );
+          return QgsPoint( point.x(), point.y(), heightAt( point ) );
+        };
+        const QgsPoint a = lift( ring[0] );
+        const QgsPoint b = lift( ring[1] );
+        const QgsPoint c = lift( ring[2] );
+        if ( ( signedArea > 0.0 ) == up )
+          appendTriangle( mesh, a, b, c );
+        else
+          appendTriangle( mesh, a, c, b );
+      }
+      const auto bounds = local.boundingBox();
+      const double extent = std::max( bounds.width(), bounds.height() );
+      // Near-collinear rings have error tied to coordinate scale, even when
+      // their area is close to zero.
+      const double roundoff = 32.0 * std::numeric_limits<double>::epsilon() * extent * extent * local.constGet()->nCoordinates();
+      if ( triangulatedArea <= 0.0 || std::abs( triangulatedArea - local.area() ) > std::max( areaTolerance( local ), roundoff ) )
+        return false;
     }
-    return triangulatedArea > 0.0 && std::abs( triangulatedArea - geometry.area() ) <= areaTolerance( geometry );
+    return !geometry.isEmpty();
   }
 
   double segmentParameter( const QgsPointXY &a, const QgsPointXY &b, const QgsPointXY &point )
@@ -300,6 +359,38 @@ namespace
   QgsPointXY interpolate( const QgsPointXY &a, const QgsPointXY &b, double t )
   {
     return QgsPointXY( a.x() + t * ( b.x() - a.x() ), a.y() + t * ( b.y() - a.y() ) );
+  }
+
+  QgsGeometry movedSharedEdges( QgsGeometry seam, const QgsPointXY &from, const QgsPointXY &to, double tolerance,
+                                QgsMultiPointXY &endpoints )
+  {
+    if ( seam.type() == Qgis::GeometryType::Unknown )
+      seam.convertGeometryCollectionToSubclass( Qgis::GeometryType::Line );
+    if ( seam.type() != Qgis::GeometryType::Line )
+      return {};
+    const auto lines = seam.isMultipart() ? seam.asMultiPolyline() : QgsMultiPolylineXY{ seam.asPolyline() };
+    QgsMultiPolylineXY moved;
+    for ( const auto &line : lines )
+      for ( int i = 1; i < line.size(); ++i )
+      {
+        const QgsPointXY &a = line[i - 1], &b = line[i];
+        if ( a.distance( b ) <= tolerance || interpolate( a, b, segmentParameter( a, b, from ) ).distance( from ) > tolerance )
+          continue;
+        QgsPolylineXY edge;
+        if ( a.distance( from ) > tolerance )
+        {
+          edge.append( a );
+          endpoints.append( a );
+        }
+        edge.append( to );
+        if ( b.distance( from ) > tolerance )
+        {
+          edge.append( b );
+          endpoints.append( b );
+        }
+        moved.append( edge );
+      }
+    return moved.isEmpty() ? QgsGeometry() : QgsGeometry::fromMultiPolylineXY( moved );
   }
 
   struct GableEave
@@ -819,114 +910,113 @@ namespace
            && !region.contains( QStringLiteral( "frustum_top" ) );
   }
 
-  FrustumRegions wholeFootprintFrustum( const QgsGeometry &footprint, const QVariantList &regions, int upper )
+  bool isAutomaticRegion( const QVariantMap &region )
   {
-    const QVariantMap entry = regions[upper].toMap();
-    if ( !isFrustumPlane( entry ) )
+    return region.value( QStringLiteral( "automatic_preview" ) ).toBool();
+  }
+
+  QgsGeometry frustumSurface( const QgsGeometry &footprint, const QVariantMap &region )
+  {
+    if ( !isFrustumPlane( region ) )
       return {};
-    const QgsGeometry drawn = regionGeometry( entry );
+    const auto drawn = regionGeometry( region );
     if ( drawn.isEmpty() || !drawn.isGeosValid() )
       return {};
-    const QgsGeometry top = footprint.contains( drawn ) ? drawn : polygonalPart( footprint.intersection( drawn ) );
-    if ( top.isEmpty() || footprint.area() - top.area() <= areaTolerance( footprint ) )
+    return footprint.contains( drawn ) ? drawn : polygonalPart( footprint.intersection( drawn ) );
+  }
+
+  FrustumRegions wholeFootprintFrustum( const QgsGeometry &footprint, const QVariantList &regions, int upper )
+  {
+    const auto top = frustumSurface( footprint, regions[upper].toMap() );
+    if ( top.isEmpty() )
+      return {};
+    const double tolerance = areaTolerance( footprint );
+    if ( top.area() <= tolerance || footprint.area() - top.area() <= tolerance )
       return {};
 
     for ( int lower = 0; lower < regions.size(); ++lower )
     {
-      const QVariantMap region = regions[lower].toMap();
-      if ( isFrustumPlane( region ) && isWholeRegion( footprint, region ) )
+      const auto region = regions[lower].toMap();
+      if ( isFrustumPlane( region ) && !isAutomaticRegion( region ) && isWholeRegion( footprint, region ) )
         return { upper, lower, footprint, top };
     }
     return { upper, -1, footprint, top };
   }
 
-  FrustumRegions findFrustumRegions( const QgsGeometry &footprint, const QVariantList &regions, bool automatic, int preferredUpper = -1 )
+  FrustumRegions drawnFrustum( const QgsGeometry &footprint, const QVariantList &regions, int upper,
+                               bool allowTouching )
   {
-    const QString connectionKey = QStringLiteral( "slope_connection" );
-    if ( preferredUpper < 0 )
-    {
-      bool manual = false;
-      for ( int upper = regions.size() - 1; upper >= 0; --upper )
-      {
-        const QVariantMap region = regions[upper].toMap();
-        if ( !isFrustumPlane( region ) || !region.value( connectionKey ).toBool() )
-          continue;
-        manual = true;
-        const auto pair = wholeFootprintFrustum( footprint, regions, upper );
-        if ( pair.upper >= 0 )
-          return pair;
-      }
-      if ( manual || !automatic )
-        return {};
-    }
-    QVector<QgsGeometry> outlines;
-    for ( const QVariant &value : regions )
-    {
-      const QVariantMap region = value.toMap();
-      QgsGeometry outline;
-      if ( isFrustumPlane( region ) )
-      {
-        outline = regionGeometry( region );
-        if ( !outline.isEmpty() && !outline.isGeosValid() )
-          outline = {};
-      }
-      outlines.append( outline );
-    }
+    const auto clipRegion = [&]( const QVariantMap &entry ) {
+      if ( !allowTouching && isAutomaticRegion( entry ) )
+        return QgsGeometry();
+      return frustumSurface( footprint, entry );
+    };
+    const auto top = clipRegion( regions[upper].toMap() );
+    if ( top.isEmpty() || ( !allowTouching && top.convexHull().area() - top.area() > areaTolerance( top ) ) )
+      return {};
 
     FrustumRegions pair;
-    double smallestBase = std::numeric_limits<double>::infinity();
-    for ( int upper = outlines.size() - 1; upper >= 0; --upper )
+    double smallestArea = std::numeric_limits<double>::infinity();
+    for ( int lower = 0; lower < regions.size(); ++lower )
     {
-      const QVariantMap entry = regions[upper].toMap();
-      if ( preferredUpper >= 0 ? upper != preferredUpper : !entry.value( connectionKey, automatic ).toBool() )
+      if ( lower == upper )
         continue;
-      const QgsGeometry &top = outlines[upper];
-      if ( top.isEmpty() )
+      auto base = clipRegion( regions[lower].toMap() );
+      const double area = base.area();
+      if ( base.isEmpty() || area >= smallestArea || area - top.area() <= areaTolerance( base )
+           || !base.boundingBox().contains( top.boundingBox() ) || !base.contains( top )
+           || ( !allowTouching && ( boundaryOf( base ).distance( top ) <= geometryTolerance( base )
+                                    || base.convexHull().area() - area > areaTolerance( base ) ) ) )
         continue;
-      const bool manual = preferredUpper >= 0;
-      if ( !manual && top.convexHull().area() - top.area() > areaTolerance( top ) )
-        continue;
-      for ( int lower = -1; lower < outlines.size(); ++lower )
-      {
-        if ( lower == upper )
-          continue;
-        const QgsGeometry &base = lower < 0 ? footprint : outlines[lower];
-        const double area = base.area();
-        if ( base.isEmpty() || area >= smallestBase || area - top.area() <= areaTolerance( base )
-             || !base.boundingBox().contains( top.boundingBox() ) || !base.contains( top )
-             || ( !manual && ( boundaryOf( base ).distance( top ) <= geometryTolerance( base )
-                               || base.convexHull().area() - area > areaTolerance( base ) ) ) )
-          continue;
-        pair = { upper, lower, base, top };
-        smallestBase = area;
-      }
-      // If the footprint was inferred, prefer an editable region of the same shape.
-      if ( pair.upper == upper && pair.lower < 0 )
-      {
-        for ( int lower = 0; lower < outlines.size(); ++lower )
-        {
-          if ( !outlines[lower].isEmpty() && footprint.isGeosEqual( outlines[lower] ) )
-          {
-            pair.lower = lower;
-            break;
-          }
-        }
-      }
+      pair = { upper, lower, std::move( base ), top };
+      smallestArea = area;
     }
     return pair;
   }
 
-  double frustumBaseHeight( const FrustumRegions &pair, const QVariantList &regions, double fallback )
+  FrustumRegions findFrustumRegions( const QgsGeometry &footprint, const QVariantList &regions, bool automatic, int preferredUpper = -1 )
+  {
+    if ( preferredUpper >= 0 )
+      return drawnFrustum( footprint, regions, preferredUpper, true );
+
+    const QString connectionKey = QStringLiteral( "slope_connection" );
+    bool manual = false;
+    for ( int upper = regions.size() - 1; upper >= 0; --upper )
+    {
+      const auto region = regions[upper].toMap();
+      if ( !isFrustumPlane( region ) || !region.value( connectionKey ).toBool() )
+        continue;
+      manual = true;
+      const auto pair = wholeFootprintFrustum( footprint, regions, upper );
+      if ( pair.upper >= 0 )
+        return pair;
+    }
+    if ( manual || !automatic )
+      return {};
+
+    FrustumRegions best;
+    for ( int upper = regions.size() - 1; upper >= 0; --upper )
+    {
+      if ( !regions[upper].toMap().value( connectionKey, automatic ).toBool() )
+        continue;
+      auto pair = drawnFrustum( footprint, regions, upper, false );
+      if ( pair.upper >= 0 && ( best.upper < 0 || pair.outline.area() < best.outline.area() ) )
+        best = std::move( pair );
+    }
+    return best;
+  }
+
+  double frustumBaseHeight( const FrustumRegions &pair, const QVariantList &regions, double buildingHeight )
   {
     if ( pair.lower >= 0 )
       return regions[pair.lower].toMap().value( QStringLiteral( "height" ) ).toDouble();
     for ( const QVariant &value : regions )
     {
-      const QVariantMap region = value.toMap();
+      const auto region = value.toMap();
       if ( isRemainder( region ) )
-        return region.value( QStringLiteral( "height" ) ).toDouble();
+        return region.value( QStringLiteral( "height" ), buildingHeight ).toDouble();
     }
-    return fallback;
+    return buildingHeight;
   }
 
   std::optional<RoofFacet> hipEndFromCorners( const QgsPolylineXY &hull, const QVector<RoofFacet> &sides, const QgsPointXY &tip,
@@ -1227,177 +1317,232 @@ namespace
   {
     double start;
     double end;
-
-    double at( double t ) const { return start + ( end - start ) * t; }
   };
-
-  bool appendRoofWalls( BuildingRoof::Mesh &mesh, const QVector<RoofPatch> &patches, double floor, double tolerance )
-  {
-    QVector<QgsGeometry> boundaries;
-    QVector<QgsGeometry> orientedPatches;
-    for ( const RoofPatch &patch : patches )
-    {
-      boundaries.append( patch.boundary );
-      orientedPatches.append( patch.geometry.forcePolygonCounterClockwise() );
-    }
-
-    // Node the boundaries so coverage on either side is constant between consecutive vertices.
-    const QgsGeometry seams = QgsGeometry::unaryUnion( boundaries );
-    if ( seams.isEmpty() )
-      return false;
-    const QgsMultiPolylineXY lines = seams.isMultipart() ? seams.asMultiPolyline() : QgsMultiPolylineXY{ seams.asPolyline() };
-    for ( const QgsPolylineXY &line : lines )
-    {
-      for ( int edgeIndex = 1; edgeIndex < line.size(); ++edgeIndex )
-      {
-        const QgsPointXY a = line[edgeIndex - 1], b = line[edgeIndex];
-        if ( a.distance( b ) <= tolerance )
-          continue;
-
-        const QgsGeometry edge = QgsGeometry::fromPolylineXY( { a, b } );
-        QgsRectangle bounds = edge.boundingBox();
-        bounds.grow( tolerance );
-        const QgsPointXY midpoint = interpolate( a, b, 0.5 );
-        const QgsGeometry middle = QgsGeometry::fromPointXY( midpoint );
-        QVector<QPair<int, int>> crossingPatches;
-        QVector<double> facetCuts{ 0.0, 1.0 };
-        for ( int i = 0; i < patches.size(); ++i )
-        {
-          const RoofPatch &patch = patches[i];
-          if ( !patch.geometry.boundingBox().intersects( bounds ) )
-            continue;
-
-          // Interior points contribute on both sides; a boundary follows the oriented polygon ring.
-          int side = 0;
-          QgsPointXY closest;
-          int next = -1;
-          const QgsGeometry &oriented = orientedPatches[i];
-          const double distance = oriented.closestSegmentWithContext( midpoint, closest, next, nullptr, 0.0 );
-          if ( distance >= 0.0 && distance <= tolerance * tolerance && next > 0 )
-          {
-            const QgsPoint start = oriented.vertexAt( next - 1 ), end = oriented.vertexAt( next );
-            side = ( end.x() - start.x() ) * ( b.x() - a.x() ) + ( end.y() - start.y() ) * ( b.y() - a.y() ) > 0.0 ? 1 : -1;
-          }
-          else if ( !patch.geometry.contains( middle ) )
-            continue;
-
-          crossingPatches.append( qMakePair( i, side ) );
-          for ( const RoofFacet &facet : patch.facets )
-          {
-            if ( !facet.geometry.boundingBox().intersects( bounds ) )
-              continue;
-            const QgsGeometry crossing = facet.geometry.intersection( edge );
-            auto vertices = crossing.vertices();
-            while ( vertices.hasNext() )
-              facetCuts.append( segmentParameter( a, b, QgsPointXY( vertices.next() ) ) );
-            auto facetVertices = facet.geometry.vertices();
-            while ( facetVertices.hasNext() )
-            {
-              const QgsPointXY vertex( facetVertices.next() );
-              const double t = segmentParameter( a, b, vertex );
-              if ( vertex.distance( interpolate( a, b, t ) ) <= tolerance )
-                facetCuts.append( t );
-            }
-          }
-        }
-        std::sort( facetCuts.begin(), facetCuts.end() );
-
-        for ( int cut = 1; cut < facetCuts.size(); ++cut )
-        {
-          if ( facetCuts[cut] - facetCuts[cut - 1] <= 1e-10 )
-            continue;
-          const QgsPointXY start = interpolate( a, b, facetCuts[cut - 1] );
-          const QgsPointXY end = interpolate( a, b, facetCuts[cut] );
-          const QgsGeometry sample = QgsGeometry::fromPointXY( interpolate( start, end, 0.5 ) );
-          QVector<WallHeights> left{ { floor, floor } };
-          QVector<WallHeights> right{ { floor, floor } };
-          for ( const auto &entry : std::as_const( crossingPatches ) )
-          {
-            const RoofPatch &patch = patches[entry.first];
-            WallHeights heights{ patch.height, patch.height };
-            for ( const RoofFacet &facet : patch.facets )
-            {
-              const double distance = facet.geometry.distance( sample );
-              if ( distance >= 0.0 && distance <= tolerance )
-              {
-                heights = { facet.heightAt( start ), facet.heightAt( end ) };
-                break;
-              }
-            }
-            if ( entry.second >= 0 )
-              left.append( heights );
-            if ( entry.second <= 0 )
-              right.append( heights );
-          }
-
-          // An intersecting roof can hide part of a wall. Split where the top surface changes.
-          QVector<double> heightCuts{ 0.0, 1.0 };
-          const auto addHeightCuts = [&]( const QVector<WallHeights> &side ) {
-            for ( int i = 1; i < side.size(); ++i )
-            {
-              for ( int j = 0; j < i; ++j )
-              {
-                const double first = side[i].start - side[j].start;
-                const double last = side[i].end - side[j].end;
-                if ( first * last < 0.0 )
-                  heightCuts.append( first / ( first - last ) );
-              }
-            }
-          };
-          addHeightCuts( left );
-          addHeightCuts( right );
-          std::sort( heightCuts.begin(), heightCuts.end() );
-          for ( int segment = 1; segment < heightCuts.size(); ++segment )
-          {
-            const double from = heightCuts[segment - 1], to = heightCuts[segment];
-            if ( to - from <= 1e-10 )
-              continue;
-            const double sampleT = ( from + to ) * 0.5;
-            const auto top = [sampleT]( const QVector<WallHeights> &side ) {
-              return *std::max_element( side.cbegin(), side.cend(), [sampleT]( const WallHeights &lhs, const WallHeights &rhs ) {
-                return lhs.at( sampleT ) < rhs.at( sampleT );
-              } );
-            };
-            const WallHeights upperLeft = top( left ), upperRight = top( right );
-            appendStep( mesh, interpolate( start, end, from ), interpolate( start, end, to ),
-                        upperLeft.at( from ), upperLeft.at( to ), upperRight.at( from ), upperRight.at( to ) );
-          }
-        }
-      }
-    }
-    return true;
-  }
-
-  bool appendPatch( BuildingRoof::Mesh &mesh, const RoofPatch &patch )
-  {
-    if ( patch.facets.isEmpty() )
-      return appendSurface( mesh, patch.geometry, patch.height, true );
-    const double minimumArea = areaTolerance( patch.geometry );
-    const bool wholeRoof = patch.geometry.isGeosEqual( patch.slopedArea );
-    for ( const RoofFacet &facet : patch.facets )
-    {
-      if ( !facet.geometry.boundingBox().intersects( patch.geometry.boundingBox() ) )
-        continue;
-      const QgsGeometry clipped = wholeRoof ? facet.geometry : polygonalPart( facet.geometry.intersection( patch.geometry ) );
-      if ( clipped.isEmpty() || clipped.area() <= minimumArea )
-        continue;
-      if ( !appendSurface( mesh, clipped, patch.height, true, &facet ) )
-        return false;
-    }
-    if ( wholeRoof )
-      return true;
-    const QgsGeometry difference = patch.geometry.difference( patch.slopedArea );
-    if ( difference.isNull() )
-      return false;
-    const QgsGeometry flat = polygonalPart( difference );
-    return flat.isEmpty() || flat.area() <= minimumArea || appendSurface( mesh, flat, patch.height, true );
-  }
 
   struct RoofOpening
   {
     QgsGeometry geometry;
     double platformHeight;
   };
+
+  std::optional<QVector<RoofFacet>> roofFaces( const QVector<RoofPatch> &patches, const QgsPointXY &center )
+  {
+    QVector<RoofFacet> faces;
+    for ( const auto &patch : patches )
+    {
+      for ( const auto &facet : patch.facets )
+      {
+        const QgsGeometry clipped = patch.geometry.intersection( facet.geometry );
+        if ( clipped.isNull() )
+          return std::nullopt;
+        auto area = polygonalPart( clipped );
+        if ( !area.isEmpty() )
+          faces.append( { std::move( area ), facet.origin, facet.height, facet.gradientX, facet.gradientY } );
+      }
+      const QgsGeometry difference = patch.slopedArea.isEmpty() ? patch.geometry : patch.geometry.difference( patch.slopedArea );
+      if ( difference.isNull() )
+        return std::nullopt;
+      auto flat = polygonalPart( difference );
+      if ( !flat.isEmpty() )
+        faces.append( { std::move( flat ), center, patch.height, 0.0, 0.0 } );
+    }
+    return faces;
+  }
+
+  RoofPatch facePatch( const RoofFacet &face )
+  {
+    RoofPatch patch{ face.geometry, boundaryOf( face.geometry ), face.height, {}, {}, {} };
+    if ( face.gradientX != 0.0 || face.gradientY != 0.0 )
+    {
+      patch.facets.append( face );
+      patch.slopedArea = face.geometry;
+    }
+    return patch;
+  }
+
+  QgsGeometry roofHeightIntersection( const RoofFacet &first, const RoofFacet &second, double grid )
+  {
+    if ( !first.geometry.boundingBox().intersects( second.geometry.boundingBox() ) )
+      return {};
+    const double dx = second.gradientX - first.gradientX;
+    const double dy = second.gradientY - first.gradientY;
+    const double gradient = std::hypot( dx, dy );
+    if ( gradient <= std::numeric_limits<double>::epsilon() )
+      return {};
+    const auto overlap = polygonalPart( first.geometry.intersection( second.geometry ) );
+    if ( overlap.isEmpty() )
+      return {};
+
+    const auto bounds = overlap.boundingBox();
+    const auto center = bounds.center();
+    const double dz = second.heightAt( center ) - first.heightAt( center );
+    double low = std::numeric_limits<double>::infinity(), high = -low;
+    auto vertices = overlap.vertices();
+    while ( vertices.hasNext() )
+    {
+      const auto point = vertices.next();
+      const double z = dz + dx * ( point.x() - center.x() ) + dy * ( point.y() - center.y() );
+      low = std::min( low, z );
+      high = std::max( high, z );
+    }
+    if ( low >= -grid * gradient || high <= grid * gradient )
+      return {};
+
+    const double nx = dx / gradient, ny = dy / gradient;
+    const QgsPointXY origin( center.x() - nx * dz / gradient, center.y() - ny * dz / gradient );
+    const double span = std::hypot( bounds.width(), bounds.height() ) + 4.0 * grid;
+    const auto line = QgsGeometry::fromPolylineXY( {
+      { origin.x() - ny * span, origin.y() + nx * span },
+      { origin.x() + ny * span, origin.y() - nx * span }
+    } );
+    // Extend the cut just past the overlap boundary so snap-rounding can
+    // node it against both roof boundaries, including at shallow angles.
+    return line.intersection( overlap.buffer( 4.0 * grid, 1 ) );
+  }
+
+  bool buildRoofEnvelope( BuildingRoof::Mesh &mesh, const QVector<RoofFacet> &faces, const QgsGeometry &footprint,
+                          double floor, double grid, QVector<RoofPatch> &visiblePatches )
+  {
+    const auto exterior = boundaryOf( footprint );
+    QVector<QgsGeometry> lines{ exterior };
+    for ( int i = 0; i < faces.size(); ++i )
+    {
+      lines.append( boundaryOf( faces[i].geometry ) );
+      for ( int j = 0; j < i; ++j )
+      {
+        auto seam = roofHeightIntersection( faces[i], faces[j], grid );
+        if ( !seam.isEmpty() )
+          lines.append( std::move( seam ) );
+      }
+    }
+
+    QgsGeometryParameters precision;
+    precision.setGridSize( grid );
+    const auto noded = QgsGeometry::unaryUnion( lines, precision );
+    if ( noded.isEmpty() )
+      return false;
+    const auto cells = QgsGeometry::polygonize( { noded } ).asGeometryCollection();
+
+    struct EdgeSides
+    {
+      const RoofFacet *left = nullptr;
+      const RoofFacet *right = nullptr;
+    };
+    std::map<std::array<double, 4>, EdgeSides> edges;
+    const auto nodeKey = [grid]( const QgsPointXY &point ) {
+      return std::array<double, 2>{ std::round( point.x() / grid ), std::round( point.y() / grid ) };
+    };
+    std::map<std::array<double, 2>, QVector<double>> nodeLevels;
+    QVector<QPair<QgsGeometry, const RoofFacet *>> panels;
+    QVector<QgsGeometry> covered;
+    const double seamTolerance = 3.0 * grid;
+    for ( const auto &cell : cells )
+    {
+      const auto sample = cell.pointOnSurface();
+      if ( sample.isEmpty() || !footprint.contains( sample ) )
+        continue;
+      const auto xy = sample.asPoint();
+      const RoofFacet *visible = nullptr;
+      double highest = -std::numeric_limits<double>::infinity();
+      double bestDistance = seamTolerance;
+      for ( const auto &face : faces )
+      {
+        if ( !face.geometry.boundingBox().buffered( bestDistance ).intersects( cell.boundingBox() ) )
+          continue;
+        const double distance = face.geometry.distance( sample );
+        const double height = face.heightAt( xy );
+        if ( distance >= 0.0 && ( distance < bestDistance || ( distance == bestDistance && height > highest ) ) )
+        {
+          visible = &face;
+          highest = height;
+          bestDistance = distance;
+        }
+      }
+      if ( !visible )
+        return false;
+      covered.append( cell );
+      panels.append( { cell, visible } );
+      visiblePatches.append( facePatch( { cell, visible->origin, visible->height, visible->gradientX, visible->gradientY } ) );
+
+      // Both roof cells use precisely the same noded edge. Ring orientation
+      // identifies which side owns it, including at the edge of a courtyard.
+      const auto rings = cell.forcePolygonCounterClockwise().asPolygon();
+      for ( const auto &ring : rings )
+        for ( int i = 1; i < ring.size(); ++i )
+        {
+          const auto &a = ring[i - 1], &b = ring[i];
+          if ( a == b )
+            continue;
+          const bool forward = a.x() < b.x() || ( a.x() == b.x() && a.y() < b.y() );
+          const auto &start = forward ? a : b;
+          const auto &end = forward ? b : a;
+          auto &edge = edges[{ start.x(), start.y(), end.x(), end.y() }];
+          auto &side = forward ? edge.left : edge.right;
+          if ( side )
+            return false;
+          side = visible;
+          nodeLevels[nodeKey( start )].append( visible->heightAt( start ) );
+          nodeLevels[nodeKey( end )].append( visible->heightAt( end ) );
+        }
+    }
+
+    if ( covered.isEmpty() )
+      return false;
+    const auto ground = QgsGeometry::unaryUnion( covered, precision );
+    const auto unmatched = footprint.symDifference( ground );
+    // The snap grid changes coordinates only at numerical precision.
+    if ( ground.isEmpty() || unmatched.isNull() || unmatched.area() > std::max( areaTolerance( footprint ), seamTolerance * exterior.length() )
+         || !appendSurface( mesh, ground, false, [floor]( const QgsPointXY & ) { return floor; } ) )
+      return false;
+
+    double maximumSlope = 1.0;
+    for ( const auto &face : faces )
+      maximumSlope = std::max( maximumSlope, std::hypot( face.gradientX, face.gradientY ) );
+    // The XY snap can shift an equal-height intersection slightly off the
+    // mathematical line. Use the same welded Z on both incident faces.
+    const double verticalTolerance = std::max( 1e-7, 4.0 * grid * maximumSlope );
+    for ( auto &[key, levels] : nodeLevels )
+    {
+      std::sort( levels.begin(), levels.end() );
+      int kept = 1;
+      for ( int i = 1; i < levels.size(); ++i )
+        if ( levels[i] - levels[kept - 1] > verticalTolerance )
+          levels[kept++] = levels[i];
+      levels.resize( kept );
+    }
+    const auto weldedHeight = [&]( const RoofFacet &face, const QgsPointXY &point ) {
+      const double height = face.heightAt( point );
+      const auto found = nodeLevels.find( nodeKey( point ) );
+      if ( found == nodeLevels.end() )
+        return height;
+      const auto &levels = found->second;
+      return *std::min_element( levels.cbegin(), levels.cend(), [height]( double a, double b ) {
+        return std::abs( a - height ) < std::abs( b - height );
+      } );
+    };
+    for ( const auto &[cell, face] : std::as_const( panels ) )
+      if ( !appendSurface( mesh, cell, true, [&]( const QgsPointXY &point ) { return weldedHeight( *face, point ); } ) )
+        return false;
+
+    for ( const auto &[key, sides] : edges )
+    {
+      const QgsPointXY start( key[0], key[1] ), end( key[2], key[3] );
+      if ( !sides.left || !sides.right )
+      {
+        const auto mid = QgsGeometry::fromPointXY( interpolate( start, end, 0.5 ) );
+        const double distance = exterior.distance( mid );
+        if ( distance < 0.0 || distance > seamTolerance )
+          return false; // A missing interior neighbor cannot become a wall to ground.
+      }
+      const auto heights = [&]( const RoofFacet *face ) {
+        return face ? WallHeights{ weldedHeight( *face, start ), weldedHeight( *face, end ) } : WallHeights{ floor, floor };
+      };
+      const auto left = heights( sides.left );
+      const auto right = heights( sides.right );
+      appendStep( mesh, start, end, left.start, left.end, right.start, right.end );
+    }
+    return true;
+  }
 
   bool cutRoofOpenings( RoofPatch &patch, const QgsGeometry &openingArea )
   {
@@ -1578,8 +1723,8 @@ RoofInteraction::RoofInteraction( QgsMapCanvas *canvas, QgisInterface *iface, Ui
 {
   QObject::connect( mUi.drawRegionCheckBox, &QCheckBox::toggled, context, [this]( bool enabled ) { setDrawing( enabled ); } );
   QObject::connect( mUi.eavesElevationSpinBox, qOverload<double>( &QDoubleSpinBox::valueChanged ), context, [this]( double height ) {
-    const int index = mAdjustingRidge ? mRidgeRegion : mAdjustingRegionIndex;
-    if ( index < 0 )
+    const int index = selectedRegion();
+    if ( index < 0 || index >= mRegions.size() )
       return;
     if ( !mAdjustingRidge && !isRoofOpening( mRegions[index].toMap() ) )
     {
@@ -1599,7 +1744,11 @@ RoofInteraction::RoofInteraction( QgsMapCanvas *canvas, QgisInterface *iface, Ui
       height = mUi.eavesElevationSpinBox->value();
     }
     QVariantMap region = mRegions[index].toMap();
+    if ( region.value( QStringLiteral( "height" ) ).toDouble() == height )
+      return;
     region.insert( QStringLiteral( "height" ), height );
+    if ( region.contains( QStringLiteral( "detected_source" ) ) )
+      region.insert( QStringLiteral( "height_edited" ), true );
     if ( setRegion( index, std::move( region ) ) )
       mChanged();
   } );
@@ -1631,8 +1780,8 @@ RoofInteraction::RoofInteraction( QgsMapCanvas *canvas, QgisInterface *iface, Ui
   mUi.eavesElevationSpinBox->setKeyboardTracking( false );
   mUi.roofLiftHeightSpinBox->setKeyboardTracking( false );
   QObject::connect( mUi.deleteRidgeButton, &QPushButton::clicked, context, [this] { deleteSelectedRoofShape(); } );
-  mUi.drawRidgeCheckBox->setToolTip( QObject::tr( "勾选后显示绘制区域的边界。左键在区域内画屋脊，右键完成并用点云拟合。双坡的两端贴边，可加一个内部折点。四面坡画两个内部端点。Ctrl＋左键关闭吸附，Alt＋左键重画。" ) );
-  mUi.drawRegionCheckBox->setToolTip( QObject::tr( "右键选择绘制区或剩余区，交叠处重复右键切区，Shift＋右键选择整个轮廓。左键落点，Shift＋左键沿用整段边界，Alt＋左键沿边追踪到点击位置。Enter 完成区域或分割线。" ) );
+  mUi.drawRidgeCheckBox->setToolTip( QObject::tr( "勾选后显示绘制区域的边界。左键在区域内画屋脊，右键或 Enter 完成并用点云拟合。双坡的两端贴边，可加一个内部折点。四面坡画两个内部端点。Ctrl＋左键关闭吸附，Alt＋左键重画。" ) );
+  mUi.drawRegionCheckBox->setToolTip( QObject::tr( "右键选择点击的区域，交叠处重复右键切区，Shift＋右键选择整个轮廓。左键落点，Shift＋左键沿用整段边界，Alt＋左键沿边追踪到点击位置。Enter 完成区域或分割线。" ) );
 }
 
 RoofInteraction::~RoofInteraction() = default;
@@ -1643,6 +1792,7 @@ void RoofInteraction::load( QgsVectorLayer *layer, const QgsFeature &building, c
   mLayer = layer;
   mFootprint = polygonalPart( building.geometry() );
   mRegions = saved.regions;
+  mDismissedDetectedRegions = QSet<QString>( saved.dismissedDetectedRegions.cbegin(), saved.dismissedDetectedRegions.cend() );
   QVariantList upperRegions;
   for ( QVariant &value : mRegions )
   {
@@ -1667,10 +1817,40 @@ void RoofInteraction::load( QgsVectorLayer *layer, const QgsFeature &building, c
   updateRemainder( mFootprint, mRegions );
   mHadSavedRegions = !mRegions.isEmpty();
   updateStoredRidges();
-  const double height = building.fields().lookupField( QStringLiteral( "height" ) ) >= 0
-                        ? building.attribute( QStringLiteral( "height" ) ).toDouble() : 0.0;
-  mBaseHeight = mRegions.isEmpty() ? ( height > 0.0 && std::isfinite( height ) ? height : 3.0 ) : saved.regionBaseHeight;
+  const QString heightField = layer->property( RoofModelSettings::BuildingHeightFieldProperty ).toString();
+  mBaseHeight = !heightField.isEmpty() ? RoofModelSettings::sourceBuildingHeight( building, heightField, 10.0 )
+                : mRegions.isEmpty() ? RoofModelSettings::sourceBuildingHeight( building, QStringLiteral( "height" ), 3.0 )
+                                     : saved.regionBaseHeight;
   mUi.eavesElevationSpinBox->setValue( mRegions.isEmpty() ? mBaseHeight : mRegions.last().toMap().value( QStringLiteral( "height" ) ).toDouble() );
+  updateRegionBoundaries();
+}
+
+void RoofInteraction::setDetectedRegions( const QVector<RoofRegions::Region> &regions )
+{
+  mDetectedRegions.clear();
+  QHash<QString, int> occurrences;
+  for ( const auto &region : regions )
+  {
+    const QgsGeometry geometry = polygonalPart( region.geometry );
+    if ( geometry.isEmpty() || !geometry.isGeosValid() || !std::isfinite( region.height ) )
+      continue;
+    QVariantMap entry = regionValue( geometry, region.height );
+    const QString wkb = entry.value( QStringLiteral( "wkb" ) ).toString();
+    const QString source = QStringLiteral( "auto:%1:%2" ).arg( wkb ).arg( occurrences[wkb]++ );
+    entry.insert( QStringLiteral( "detected_source" ), source );
+    mDetectedRegions.append( std::move( entry ) );
+  }
+  updateRegionBoundaries();
+}
+
+void RoofInteraction::setRegionBoundariesVisible( bool visible )
+{
+  mRegionBoundariesVisible = visible;
+  updateRegionBoundaries();
+  if ( mOutline ) mOutline->setVisible( visible );
+  if ( mVertexHandles ) mVertexHandles->setVisible( visible );
+  if ( mRidgeOutline ) mRidgeOutline->setVisible( visible );
+  if ( mStoredRidgeOutline ) mStoredRidgeOutline->setVisible( visible );
 }
 
 void RoofInteraction::reset()
@@ -1690,6 +1870,9 @@ void RoofInteraction::reset()
   mBoundaryPaths.clear();
   mFootprint = {};
   mRegions.clear();
+  mDetectedRegions.clear();
+  mInteriorRegions.clear();
+  mDismissedDetectedRegions.clear();
   mUndoHistory.clear();
   mHadSavedRegions = false;
   cancelDraft();
@@ -1702,6 +1885,8 @@ void RoofInteraction::clearRegions()
   mUi.drawRegionCheckBox->setChecked( false );
   mUi.drawRidgeCheckBox->setChecked( false );
   mRegions.clear();
+  mDetectedRegions.clear();
+  mDismissedDetectedRegions.clear();
   mUndoHistory.clear();
   mHadSavedRegions = false;
   updateRegionBoundaries();
@@ -1712,7 +1897,65 @@ void RoofInteraction::clearRegions()
 void RoofInteraction::addToSelection( RoofModelSettings::Selection &selection ) const
 {
   selection.regions = mRegions;
+  for ( QVariant &value : selection.regions )
+  {
+    QVariantMap region = value.toMap();
+    region.remove( QStringLiteral( "height_edited" ) );
+    region.remove( QStringLiteral( "use_detected_shape" ) );
+    value = std::move( region );
+  }
   selection.regionBaseHeight = mBaseHeight;
+  selection.dismissedDetectedRegions = mDismissedDetectedRegions.values();
+  selection.dismissedDetectedRegions.sort();
+}
+
+void RoofInteraction::addDetectedRegionsToSelection( RoofModelSettings::Selection &selection ) const
+{
+  const int slopeBase = findFrustumRegions( mFootprint, selection.regions, false ).lower;
+  QSet<QString> adoptedSources;
+  QVector<QgsGeometry> savedOutlines;
+  for ( int i = 0; i < selection.regions.size(); ++i )
+  {
+    QVariantMap entry = selection.regions[i].toMap();
+    if ( isRemainder( entry ) )
+      continue;
+    const auto edited = mRegions.value( i ).toMap();
+    const QString source = edited.value( QStringLiteral( "detected_source" ) ).toString();
+    savedOutlines.append( regionGeometry( entry ) );
+    if ( !source.isEmpty() )
+    {
+      adoptedSources.insert( source );
+      if ( i != slopeBase && isFrustumPlane( entry ) && !entry.contains( QStringLiteral( "slope_connection" ) )
+           && !edited.value( QStringLiteral( "height_edited" ) ).toBool() )
+      {
+        if ( std::any_of( mDetectedRegions.cbegin(), mDetectedRegions.cend(), [&]( const QVariant &value ) {
+          const QVariantMap original = value.toMap();
+          return original.value( QStringLiteral( "detected_source" ) ).toString() == source
+                 && original.value( QStringLiteral( "wkb" ) ) == entry.value( QStringLiteral( "wkb" ) )
+                 && original.value( QStringLiteral( "height" ) ) == entry.value( QStringLiteral( "height" ) );
+        } ) )
+        {
+          entry.insert( QStringLiteral( "automatic_preview" ), true );
+          selection.regions[i] = std::move( entry );
+        }
+      }
+    }
+  }
+  for ( const QVariantList *candidates : { &mDetectedRegions, &mInteriorRegions } )
+  {
+    for ( const QVariant &value : *candidates )
+    {
+      QVariantMap entry = value.toMap();
+      const QString source = entry.value( QStringLiteral( "detected_source" ) ).toString();
+      if ( adoptedSources.contains( source ) || isDismissedDetectedRegion( entry ) )
+        continue;
+      const QgsGeometry outline = regionGeometry( entry );
+      if ( std::any_of( savedOutlines.cbegin(), savedOutlines.cend(), [&]( const QgsGeometry &saved ) { return sameRegionGeometry( outline, saved ); } ) )
+        continue;
+      entry.insert( QStringLiteral( "automatic_preview" ), true );
+      selection.regions.append( std::move( entry ) );
+    }
+  }
 }
 
 bool RoofInteraction::addDragToSelection( RoofModelSettings::Selection &selection )
@@ -1747,14 +1990,17 @@ bool RoofInteraction::frustumMode() const
 int RoofInteraction::slopeConnectionUpper( int activeUpper, int activeLower ) const
 {
   const int selected = mAdjustingRegionIndex;
-  if ( selected < 0 || isRoofOpening( mRegions[selected].toMap() ) )
+  if ( selected < 0 )
     return -1;
-  const bool remainder = isRemainder( mRegions[selected].toMap() );
-  if ( wholeFootprintFrustum( mFootprint, mRegions, selected ).upper >= 0 )
-    return selected;
+  const auto region = mRegions[selected].toMap();
+  if ( isRoofOpening( region ) )
+    return -1;
+  const bool remainder = isRemainder( region );
   if ( activeUpper >= 0 && ( selected == activeUpper || selected == activeLower || ( activeLower < 0 && remainder ) ) )
     return activeUpper;
-  if ( !remainder && !isWholeRegion( mFootprint, mRegions[selected].toMap() ) )
+  if ( wholeFootprintFrustum( mFootprint, mRegions, selected ).upper >= 0 )
+    return selected;
+  if ( !remainder && !isWholeRegion( mFootprint, region ) )
     return -1;
   int candidate = -1;
   for ( int upper = mRegions.size() - 1; upper >= 0; --upper )
@@ -1786,7 +2032,7 @@ void RoofInteraction::setSlopeConnection( bool slope )
     if ( pair.upper < 0 || !addFrustumFacets( candidate, pair.outline, pair.top, 1.0 ) )
     {
       updateOutline();
-      message( QObject::tr( "无法将所选上表面连接到整个建筑轮廓，请检查两圈边界。" ), Qgis::MessageLevel::Warning );
+      message( QObject::tr( "无法将此上表面连接到建筑外轮廓，请检查区域边界。" ), Qgis::MessageLevel::Warning );
       return;
     }
     for ( int other = 0; other < regions.size(); ++other )
@@ -1802,7 +2048,7 @@ void RoofInteraction::setSlopeConnection( bool slope )
     }
     const double upper = region.value( QStringLiteral( "height" ) ).toDouble();
     if ( upper <= frustumBaseHeight( pair, regions, mBaseHeight ) )
-      message( QObject::tr( "已连接整个建筑轮廓。上表面高程需要高于下表面，才能生成坡面。" ), Qgis::MessageLevel::Warning );
+      message( QObject::tr( "上表面高程需要高于建筑檐口，才能生成坡面。" ), Qgis::MessageLevel::Warning );
   }
   region.insert( key, slope );
   regions[index] = std::move( region );
@@ -1827,6 +2073,7 @@ void RoofInteraction::setRoofOpening( bool opening )
     region.remove( QStringLiteral( "roof_opening" ) );
   if ( setRegion( index, std::move( region ) ) )
   {
+    updateRegionBoundaries();
     updateOutline();
     updateDeleteRidgeButton();
     updateStoredRidges();
@@ -1839,12 +2086,11 @@ void RoofInteraction::setRoofOpening( bool opening )
 bool RoofInteraction::initializeFrustum( QVariantList &regions, int index )
 {
   const FrustumRegions pair = findFrustumRegions( mFootprint, regions, frustumMode() );
-  if ( pair.upper < 0 || ( index != pair.upper && index != pair.lower ) )
+  if ( pair.upper < 0 || pair.lower < 0 || ( index != pair.upper && index != pair.lower ) )
     return false;
-  const bool newBase = pair.lower < 0;
   QVariantMap upper = regions[pair.upper].toMap();
-  double baseHeight = frustumBaseHeight( pair, regions, mBaseHeight );
-  QVariantMap lower = newBase ? regionValue( pair.outline, baseHeight ) : regions[pair.lower].toMap();
+  QVariantMap lower = regions[pair.lower].toMap();
+  double baseHeight = lower.value( QStringLiteral( "height" ) ).toDouble();
   double topHeight = upper.value( QStringLiteral( "height" ) ).toDouble();
   RoofPatch profile{ pair.outline, {}, 0.0, {}, {}, {} };
   double fittedBase = baseHeight, fittedLift = std::max( 1.0, topHeight - baseHeight );
@@ -1852,7 +2098,7 @@ bool RoofInteraction::initializeFrustum( QVariantList &regions, int index )
   const bool fitted = addFrustumFacets( profile, pair.outline, pair.top, 1.0 )
                       && fitFacetHeights( profile, observations, fittedBase, fittedLift );
   bool usedFit = fitted;
-  if ( newBase || index == pair.lower )
+  if ( index == pair.lower )
     baseHeight = fitted ? fittedBase : baseHeight;
   if ( index == pair.upper )
   {
@@ -1872,10 +2118,7 @@ bool RoofInteraction::initializeFrustum( QVariantList &regions, int index )
   upper.insert( QStringLiteral( "height" ), topHeight );
   lower.insert( QStringLiteral( "height" ), baseHeight );
   regions[pair.upper] = upper;
-  if ( newBase )
-    regions.append( lower );
-  else
-    regions[pair.lower] = lower;
+  regions[pair.lower] = lower;
   return usedFit;
 }
 
@@ -1884,13 +2127,16 @@ bool RoofInteraction::setRegions( QVariantList regions )
   if ( regions == mRegions )
     return false;
   updateRemainder( mFootprint, regions );
-  mUndoHistory.append( UndoState{ mRegions, selectedRegion(), mAdjustingRidge } );
+  mUndoHistory.append( UndoState{ mRegions, mDismissedDetectedRegions, selectedRegion(), mAdjustingRidge } );
   mRegions = std::move( regions );
   return true;
 }
 
 bool RoofInteraction::setRegion( int index, QVariantMap region )
 {
+  if ( mRegions[index].toMap() == region )
+    return false;
+  region.remove( QStringLiteral( "automatic_preview" ) );
   QVariantList regions = mRegions;
   regions[index] = std::move( region );
   return setRegions( std::move( regions ) );
@@ -1949,6 +2195,7 @@ void RoofInteraction::undo()
   cancelDraft();
   cancelRidge();
   mRegions = std::move( state.regions );
+  mDismissedDetectedRegions = std::move( state.dismissedDetectedRegions );
   if ( mRegions.isEmpty() )
     mUi.drawRidgeCheckBox->setChecked( false );
   if ( state.selectedRegion >= 0 && state.selectedRegion < mRegions.size() )
@@ -2104,7 +2351,9 @@ bool RoofInteraction::press( QgsMapMouseEvent *event )
         pickRidge( ridge, event );
         return true;
       }
-      const int region = regionAt( mapPoint );
+      int region = regionAt( mapPoint );
+      if ( region < 0 )
+        region = adoptDetectedRegion( QgsGeometry::fromPointXY( mCanvas->mapSettings().mapToLayerCoordinates( mLayer, mapPoint ) ) );
       if ( region >= 0 )
       {
         mUi.drawRegionCheckBox->setChecked( true );
@@ -2214,7 +2463,7 @@ void RoofInteraction::finishRegionSketch( bool allowSplit )
   addRegion( clipped );
 }
 
-int RoofInteraction::regionAt( const QgsPointXY &mapPoint, int after, bool includeWhole, bool includeOpenings ) const
+int RoofInteraction::regionAt( const QgsPointXY &mapPoint, int after, bool includeWhole, bool includeOpenings, bool includeRemainder ) const
 {
   const QgsGeometry point = QgsGeometry::fromPointXY( mCanvas->mapSettings().mapToLayerCoordinates( mLayer, mapPoint ) );
   if ( !mFootprint.intersects( point ) )
@@ -2224,7 +2473,8 @@ int RoofInteraction::regionAt( const QgsPointXY &mapPoint, int after, bool inclu
   {
     const int index = ( after + offset ) % mRegions.size();
     const QVariantMap region = mRegions[index].toMap();
-    if ( ( !includeOpenings && isRoofOpening( region ) ) || !regionGeometry( region ).intersects( point ) )
+    if ( ( !includeOpenings && isRoofOpening( region ) ) || ( !includeRemainder && isRemainder( region ) )
+         || !regionGeometry( region ).intersects( point ) )
       continue;
     if ( !isWholeRegion( mFootprint, region ) )
       return index;
@@ -2232,6 +2482,102 @@ int RoofInteraction::regionAt( const QgsPointXY &mapPoint, int after, bool inclu
       wholeIndex = index;
   }
   return wholeIndex;
+}
+
+bool RoofInteraction::isDismissedDetectedRegion( const QVariantMap &region ) const
+{
+  if ( mDismissedDetectedRegions.isEmpty() )
+    return false;
+  if ( mDismissedDetectedRegions.contains( region.value( QStringLiteral( "detected_source" ) ).toString() )
+       || mDismissedDetectedRegions.contains( region.value( QStringLiteral( "wkb" ) ).toString() ) )
+    return true;
+  const QgsGeometry shape = regionGeometry( region );
+  return std::any_of( mDismissedDetectedRegions.cbegin(), mDismissedDetectedRegions.cend(), [&]( const QString &value ) {
+    if ( value.startsWith( QStringLiteral( "auto:" ) ) )
+      return false;
+    return sameRegionGeometry( geometryFromValue( value ), shape );
+  } );
+}
+
+int RoofInteraction::adoptDetectedRegion( const QgsGeometry &point, DetectedRegionHit hit, double snapPixels )
+{
+  if ( hit != DetectedRegionHit::WholeFootprint && snapPixels <= 0.0 && !mFootprint.intersects( point ) )
+    return -1;
+  const auto isAvailable = [&]( const QVariantMap &region ) {
+    const QVariant source = region.value( QStringLiteral( "detected_source" ) );
+    const QVariant wkb = region.value( QStringLiteral( "wkb" ) );
+    return !isDismissedDetectedRegion( region )
+           && std::none_of( mRegions.cbegin(), mRegions.cend(), [&]( const QVariant &existing ) {
+                const QVariantMap item = existing.toMap();
+                const QVariant existingSource = item.value( QStringLiteral( "detected_source" ) );
+                return !isRemainder( item ) && ( existingSource.isValid() ? existingSource == source
+                                                                         : item.value( QStringLiteral( "wkb" ) ) == wkb );
+              } );
+  };
+
+  QVariantMap chosen;
+  QVariantMap nearestRegion;
+  double chosenArea = std::numeric_limits<double>::infinity();
+  double nearestDistance = snapPixels > 0.0 ? snapPixels * mCanvas->mapUnitsPerPixel() : 0.0;
+  for ( const QVariant &value : std::as_const( mDetectedRegions ) )
+  {
+    const QVariantMap region = value.toMap();
+    if ( hit == DetectedRegionHit::LocalSurface && isWholeRegion( mFootprint, region ) )
+      continue;
+    const QgsGeometry shape = regionGeometry( region );
+    const bool matches = hit == DetectedRegionHit::WholeFootprint ? shape.isGeosEqual( mFootprint ) : shape.intersects( point );
+    if ( ( !matches && nearestDistance <= 0.0 ) || !isAvailable( region ) )
+      continue;
+    if ( matches )
+    {
+      chosen = region;
+      chosenArea = shape.area();
+      break;
+    }
+    if ( nearestDistance > 0.0 )
+    {
+      QgsPointXY closest;
+      int next = -1;
+      if ( boundaryOf( shape ).closestSegmentWithContext( point.asPoint(), closest, next ) < 0.0 )
+        continue;
+      const auto &settings = mCanvas->mapSettings();
+      const double distance = settings.layerToMapCoordinates( mLayer, closest ).distance( settings.layerToMapCoordinates( mLayer, point.asPoint() ) );
+      if ( distance < nearestDistance )
+      {
+        nearestRegion = region;
+        nearestDistance = distance;
+      }
+    }
+  }
+
+  QgsGeometry interiorShape;
+  if ( hit != DetectedRegionHit::WholeFootprint )
+  {
+    for ( const QVariant &value : std::as_const( mInteriorRegions ) )
+    {
+      const QVariantMap region = value.toMap();
+      const QgsGeometry shape = regionGeometry( region );
+      const double area = shape.area();
+      if ( area >= chosenArea || !shape.contains( point ) || !isAvailable( region ) )
+        continue;
+      chosen = region;
+      chosenArea = area;
+      interiorShape = shape;
+    }
+  }
+  if ( chosen.isEmpty() )
+    chosen = nearestRegion;
+  if ( chosen.isEmpty() )
+    return -1;
+  if ( !interiorShape.isEmpty() )
+    chosen.insert( QStringLiteral( "height" ), estimateElevation( interiorShape, mLayer, mUi.pointCloudComboBox->currentData().toString(), mBaseHeight ) );
+  QVariantList regions = mRegions;
+  regions.append( std::move( chosen ) );
+  setRegions( std::move( regions ) );
+  updateRegionBoundaries();
+  if ( !interiorShape.isEmpty() )
+    mChanged();
+  return mRegions.size() - 1;
 }
 
 bool RoofInteraction::switchRegion( const QgsPointXY &mapPoint )
@@ -2244,7 +2590,7 @@ bool RoofInteraction::switchRegion( const QgsPointXY &mapPoint )
   const QgsGeometry point = QgsGeometry::fromPointXY( mCanvas->mapSettings().mapToLayerCoordinates( mLayer, mapPoint ) );
   if ( !mFootprint.intersects( point ) )
     return false;
-  const int index = regionAt( mapPoint, mAdjustingRegionIndex, false );
+  const int index = regionAt( mapPoint, mAdjustingRegionIndex, false, true, false );
   if ( index >= 0 && std::any_of( mRegions.cbegin(), mRegions.cend(), [&]( const QVariant &value ) {
     const QVariantMap region = value.toMap();
     return isRoofOpening( region ) && regionGeometry( region ).intersects( point );
@@ -2276,25 +2622,40 @@ bool RoofInteraction::switchRegion( const QgsPointXY &mapPoint )
       selectRegion( pair.upper );
       return true;
     }
-    if ( index < 0 || index == pair.lower || isRemainder( mRegions[index].toMap() ) )
+    if ( pair.lower >= 0 && ( index < 0 || index == pair.lower ) )
     {
-      if ( pair.lower >= 0 )
+      const QVariantMap lower = mRegions[pair.lower].toMap();
+      if ( !isRemainder( lower ) && regionGeometry( lower ).intersects( point ) )
+      {
         selectRegion( pair.lower );
-      else
-        addRegion( mFootprint, RegionKind::Whole );
-      return true;
+        return true;
+      }
     }
+  }
+  if ( index >= 0 && index != mAdjustingRegionIndex && !mAdjustingRegion.intersects( point ) )
+  {
+    selectRegion( index );
+    return true;
+  }
+  const int detected = adoptDetectedRegion( point, DetectedRegionHit::LocalSurface );
+  if ( detected >= 0 )
+  {
+    selectRegion( detected );
+    return true;
   }
   if ( index >= 0 )
   {
     selectRegion( index );
     return true;
   }
-  const auto remaining = remainingRoofArea( mFootprint, mRegions );
-  if ( !remaining || remaining->isEmpty() || !remaining->intersects( point ) )
-    return false;
-  addRegion( *remaining, RegionKind::Remainder );
-  return true;
+  const int adoptedWhole = adoptDetectedRegion( {}, DetectedRegionHit::WholeFootprint );
+  const int whole = adoptedWhole >= 0 ? adoptedWhole : regionAt( mapPoint, mAdjustingRegionIndex, true, true, false );
+  if ( whole >= 0 && mRegions[whole].toMap().contains( QStringLiteral( "detected_source" ) ) )
+  {
+    selectRegion( whole );
+    return true;
+  }
+  return false;
 }
 
 void RoofInteraction::selectRegion( int index )
@@ -2337,6 +2698,12 @@ void RoofInteraction::selectWholeFootprint()
       return;
     }
   }
+  const int detected = adoptDetectedRegion( {}, DetectedRegionHit::WholeFootprint );
+  if ( detected >= 0 )
+  {
+    selectRegion( detected );
+    return;
+  }
   addRegion( mFootprint, RegionKind::Whole );
 }
 
@@ -2352,15 +2719,7 @@ void RoofInteraction::addRegion( const QgsGeometry &region, RegionKind kind )
 {
   double height = kind != RegionKind::Drawn && !mRegions.isEmpty()
                   ? mBaseHeight : estimateElevation( region, mLayer, mUi.pointCloudComboBox->currentData().toString(), mBaseHeight );
-  if ( kind == RegionKind::Whole )
-  {
-    const FrustumRegions pair = findFrustumRegions( mFootprint, mRegions, frustumMode() );
-    if ( pair.upper >= 0 && pair.lower < 0 )
-      height = frustumBaseHeight( pair, mRegions, mBaseHeight );
-  }
-  QVariantMap entry = regionValue( region, height );
-  if ( kind == RegionKind::Remainder )
-    entry.insert( QStringLiteral( "remainder" ), true );
+  const QVariantMap entry = regionValue( region, height );
   QVariantList regions = mRegions;
   const int index = regions.size();
   regions.append( entry );
@@ -2445,9 +2804,10 @@ bool RoofInteraction::doubleClick( QgsMapMouseEvent *event )
   bool changed = false;
   if ( vertex )
   {
-    changed = modifyRegionVertex( VertexEdit::Remove, *vertex );
+    QString failure;
+    changed = modifyRegionVertex( VertexEdit::Remove, *vertex, {}, nullptr, &failure );
     if ( !changed )
-      message( QObject::tr( "无法删除此顶点。请保留原始轮廓、有效多边形和相邻分界。" ), Qgis::MessageLevel::Warning );
+      message( failure.isEmpty() ? QObject::tr( "无法删除此顶点。请检查区域轮廓和相邻分界。" ) : failure, Qgis::MessageLevel::Warning );
   }
   else if ( const auto edge = regionEdgeAt( shape, event->originalMapPoint() ) )
   {
@@ -2500,11 +2860,19 @@ void RoofInteraction::canvasEvent( QEvent *event )
   }
 }
 
-bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY &from, QgsPointXY to, QVariantList *preview )
+bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY &from, QgsPointXY to, QVariantList *preview, QString *failure )
 {
+  if ( failure )
+    failure->clear();
+  const auto reject = [&]( const QString &reason ) {
+    if ( failure )
+      *failure = reason;
+    return false;
+  };
+  const int selectedIndexBeforeEdit = mAdjustingRegionIndex;
   const QVariantList &current = mRegions;
-  const bool shared = isPartition( current[mAdjustingRegionIndex] );
-  const bool opening = isRoofOpening( current[mAdjustingRegionIndex].toMap() );
+  const bool shared = isPartition( current[selectedIndexBeforeEdit] );
+  const bool opening = isRoofOpening( current[selectedIndexBeforeEdit].toMap() );
   const double tolerance = geometryTolerance( mFootprint );
   const QgsGeometry fromPoint = QgsGeometry::fromPointXY( from );
   if ( shared && operation != VertexEdit::Insert )
@@ -2517,13 +2885,13 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
     {
       const QgsPointXY a( boundary.vertexAt( next - 1 ) ), b( boundary.vertexAt( next ) );
       if ( from.distance( a ) <= tolerance || from.distance( b ) <= tolerance )
-        return false;
+        return reject( QObject::tr( "该点是建筑轮廓的原始转角。" ) );
       if ( operation == VertexEdit::Move )
       {
         const double t = segmentParameter( a, b, to );
         to = interpolate( a, b, t );
         if ( to.distance( a ) <= tolerance || to.distance( b ) <= tolerance )
-          return false;
+          return reject( QObject::tr( "请将分区点留在这段建筑边的两端之间。" ) );
       }
     }
   }
@@ -2533,18 +2901,36 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
   const double minimumArea = areaTolerance( mFootprint );
   const QgsGeometry selected = activeRegionShape();
   const QgsGeometry selectedBoundary = boundaryOf( selected );
+  QgsVertexId collapsedRing;
+  QgsGeometry selectedHole;
+  QgsGeometry filledHole;
+  if ( operation == VertexEdit::Remove )
+  {
+    int vertex, previous, next;
+    double distance;
+    selected.closestVertex( from, vertex, previous, next, distance );
+    if ( vertex >= 0 && selected.vertexIdFromVertexNr( vertex, collapsedRing ) )
+      selectedHole = regionInteriorRing( selected, collapsedRing );
+    if ( !selectedHole.isEmpty() && selected.constGet()->vertexCount( collapsedRing.part, collapsedRing.ring ) <= 4 )
+    {
+      filledHole = selectedHole;
+      if ( !mFootprint.contains( filledHole ) )
+        return reject( QObject::tr( "此内环属于建筑轮廓，无法填平。" ) );
+    }
+  }
+  QVector<int> filledRegions;
   QVariantList updated = current;
+  QVector<QgsGeometry> editable( current.size() );
+  QVector<QgsGeometry> removalLimits( current.size() );
+  QVector<QgsMultiPointXY> seamEndpoints( current.size() );
   QVector<QgsGeometry> oldPartition;
   QVector<QgsGeometry> newPartition;
   QVector<QgsGeometry> oldAdjacent;
   QVector<QgsGeometry> newAdjacent;
-  double partitionArea = 0.0;
-  bool changed = false;
+  QVector<QPair<int, QgsGeometry>> movedSeams;
   for ( int index = 0; index < current.size(); ++index )
   {
-    if ( shared != isPartition( current[index] ) )
-      continue;
-    QVariantMap entry = current[index].toMap();
+    const QVariantMap entry = current[index].toMap();
     if ( isRemainder( entry ) )
       continue;
     if ( !shared && index != mAdjustingRegionIndex && ( opening || isRoofOpening( entry ) ) )
@@ -2552,27 +2938,81 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
     QgsGeometry shape = regionGeometry( entry );
     if ( shape.isEmpty() )
       continue;
-    const QgsGeometry boundary = boundaryOf( shape );
-    const bool touches = boundary.distance( fromPoint ) <= tolerance;
-    if ( shared )
-      oldPartition.append( shape );
-    else if ( index != mAdjustingRegionIndex )
+    if ( !filledHole.isEmpty() && index != mAdjustingRegionIndex )
     {
-      if ( !touches )
+      if ( !isRoofOpening( entry ) && sameRegionGeometry( filledHole, shape ) )
+      {
+        filledRegions.append( index );
+        if ( shared && isPartition( current[index] ) )
+          oldPartition.append( shape );
+        continue;
+      }
+      if ( !shared )
+        continue;
+    }
+    if ( shared != isPartition( current[index] ) )
+      continue;
+    if ( !shared && index != mAdjustingRegionIndex )
+    {
+      const QgsGeometry boundary = boundaryOf( shape );
+      if ( boundary.distance( fromPoint ) > tolerance )
         continue;
       const QgsGeometry seam = selectedBoundary.intersection( boundary );
       const QgsGeometry overlap = selected.intersection( shape );
       if ( seam.isEmpty() || seam.length() <= tolerance || seam.distance( fromPoint ) > tolerance
            || overlap.isNull() || overlap.area() > minimumArea )
         continue;
+      if ( operation == VertexEdit::Move )
+      {
+        movedSeams.append( qMakePair( index, movedSharedEdges( seam, from, to, tolerance, seamEndpoints[index] ) ) );
+        seamEndpoints[mAdjustingRegionIndex] += seamEndpoints[index];
+      }
     }
-    if ( !shared )
+    if ( operation == VertexEdit::Remove && filledHole.isEmpty() && index != selectedIndexBeforeEdit
+         && !opening && !isRoofOpening( entry ) && shape.boundingBox().intersects( fromPoint.boundingBox() ) )
+    {
+      if ( !selectedHole.isEmpty() && sameRegionGeometry( selectedHole, shape ) )
+        removalLimits[index] = selected.combine( shape );
+      else if ( selectedHole.isEmpty() )
+      {
+        int vertex, previous, next;
+        double distance;
+        shape.closestVertex( from, vertex, previous, next, distance );
+        QgsVertexId id;
+        if ( vertex >= 0 && distance <= tolerance * tolerance && shape.vertexIdFromVertexNr( vertex, id )
+             && sameRegionGeometry( regionInteriorRing( shape, id ), selected ) )
+          removalLimits[selectedIndexBeforeEdit] = shape.combine( selected );
+      }
+    }
+    editable[index] = std::move( shape );
+  }
+
+  double partitionArea = 0.0;
+  bool changed = false;
+  for ( int index = 0; index < editable.size(); ++index )
+  {
+    QgsGeometry shape = editable[index];
+    if ( shape.isEmpty() )
+      continue;
+    const QgsGeometry originalShape = shape;
+    QVariantMap entry = current[index].toMap();
+    const bool touches = boundaryOf( shape ).distance( fromPoint ) <= tolerance;
+    if ( shared )
+      oldPartition.append( shape );
+    else
       oldAdjacent.append( shape );
     bool changedShape = false;
-    if ( touches )
+    if ( touches && ( filledHole.isEmpty() || index == mAdjustingRegionIndex ) )
     {
       int vertex, previous, next;
       double distance;
+      // Keep the unmoved end of each shared segment fixed, even on an older outline with no vertex there.
+      for ( const QgsPointXY &endpoint : std::as_const( seamEndpoints[index] ) )
+      {
+        shape.closestVertex( endpoint, vertex, previous, next, distance );
+        if ( ( vertex < 0 || distance > tolerance * tolerance ) && !shape.addTopologicalPoint( QgsPoint( endpoint ), tolerance ) )
+          return reject( QObject::tr( "无法固定相邻区域共边的另一端。" ) );
+      }
       shape.closestVertex( from, vertex, previous, next, distance );
       const bool hasVertex = vertex >= 0 && distance <= tolerance * tolerance;
       if ( operation == VertexEdit::Insert && !hasVertex )
@@ -2583,9 +3023,23 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
       }
       else if ( operation == VertexEdit::Remove && hasVertex )
       {
-        QgsVertexId id;
-        if ( !shape.vertexIdFromVertexNr( vertex, id ) || shape.constGet()->vertexCount( id.part, id.ring ) <= 4 || !shape.deleteVertex( vertex ) )
-          return false;
+        if ( !filledHole.isEmpty() )
+        {
+          if ( !shape.deleteRing( collapsedRing.ring, collapsedRing.part ) )
+            return reject( QObject::tr( "无法移除该区域的内环。" ) );
+          if ( shape.isMultipart() && !shape.isGeosValid() )
+            shape = polygonalPart( selected.combine( filledHole ) );
+        }
+        else
+        {
+          QgsVertexId id;
+          if ( !shape.vertexIdFromVertexNr( vertex, id ) )
+            return false;
+          if ( shape.constGet()->vertexCount( id.part, id.ring ) <= 4 )
+            return reject( QObject::tr( "删除后该边界将不足三个顶点。" ) );
+          if ( !shape.deleteVertex( vertex ) )
+            return false;
+        }
         changedShape = true;
       }
       else if ( operation == VertexEdit::Move )
@@ -2594,21 +3048,27 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
         if ( !hasVertex )
         {
           if ( !shape.addTopologicalPoint( QgsPoint( from ), tolerance ) )
-            return false;
+            return reject( QObject::tr( "无法在相邻区域的共边上同步这个顶点。" ) );
           shape.closestVertex( from, vertex, previous, next, distance );
         }
         if ( vertex < 0 || !shape.moveVertex( to.x(), to.y(), vertex ) )
-          return false;
+          return reject( QObject::tr( "无法更新这个顶点。" ) );
         changedShape = true;
       }
     }
     if ( changedShape )
     {
+      if ( operation != VertexEdit::Insert && !shape.isGeosValid() )
+        shape = repairEditedRegion( shape, originalShape, minimumArea );
+      if ( !shape.isEmpty() && !removalLimits[index].isEmpty() )
+        shape = polygonalPart( shape.intersection( removalLimits[index] ) );
       if ( !shape.isGeosValid() || shape.area() <= 0.0 )
-        return false;
+        return reject( operation == VertexEdit::Remove
+                       ? QObject::tr( "删点后无法形成有效的区域边界。" )
+                       : QObject::tr( "这个位置无法形成有效的区域边界。" ) );
       const QgsGeometry outside = shape.difference( mFootprint );
       if ( outside.isNull() || outside.area() > minimumArea )
-        return false;
+        return reject( QObject::tr( "编辑后区域超出建筑轮廓。" ) );
 
       const QgsGeometry ridge = storedGeometry( entry, QStringLiteral( "ridge" ) );
       if ( !ridge.isEmpty() && !entry.contains( QStringLiteral( "ridge_support" ) ) )
@@ -2618,11 +3078,11 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
         {
           if ( !addRidgeFacets( candidate, shape, ridge.asPolyline(), entry.value( QStringLiteral( "ridge_lift" ) ).toDouble(),
                                 storedRidgeType( entry ), storedGableWidths( entry ) ) )
-            return false;
+            return reject( QObject::tr( "编辑后现有屋脊与区域边界无法成坡。" ) );
         }
         catch ( const QgsNotSupportedException & )
         {
-          return false;
+          return reject( QObject::tr( "编辑后现有屋脊与区域边界无法成坡。" ) );
         }
       }
       if ( entry.contains( QStringLiteral( "frustum_top" ) ) && !entry.contains( QStringLiteral( "frustum_support" ) ) )
@@ -2630,9 +3090,10 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
         RoofPatch candidate{ shape, {}, 0.0, {}, {}, {} };
         if ( !addFrustumFacets( candidate, shape, storedGeometry( entry, QStringLiteral( "frustum_top" ) ),
                                 entry.value( QStringLiteral( "frustum_lift" ) ).toDouble() ) )
-          return false;
+          return reject( QObject::tr( "编辑后棱台上表面无法与下边界连接。" ) );
       }
       entry.insert( QStringLiteral( "wkb" ), geometryValue( shape ) );
+      entry.remove( QStringLiteral( "automatic_preview" ) );
       updated[index] = entry;
       changed = true;
     }
@@ -2648,11 +3109,36 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
     return false;
   if ( shared )
   {
+    if ( !filledHole.isEmpty() )
+      oldPartition.append( filledHole );
     const QgsGeometry original = QgsGeometry::unaryUnion( oldPartition );
     const QgsGeometry revised = QgsGeometry::unaryUnion( newPartition );
     const QgsGeometry change = original.symDifference( revised );
     if ( change.isNull() || change.area() > minimumArea || partitionArea - revised.area() > minimumArea )
-      return false;
+      return reject( QObject::tr( "此编辑会改变分割区域的覆盖范围，或让分区相互重叠。" ) );
+  }
+  else if ( operation == VertexEdit::Move && !movedSeams.isEmpty() )
+  {
+    // A common corner may sit at the end of a seam, where an exposed edge is free to move.
+    const QgsGeometry revisedSelected = regionGeometry( updated[mAdjustingRegionIndex].toMap() );
+    const QgsGeometry selectedBuffer = boundaryOf( revisedSelected ).buffer( 4.0 * tolerance, 4 );
+    for ( const auto &seam : std::as_const( movedSeams ) )
+    {
+      const QgsGeometry neighbor = regionGeometry( updated[seam.first].toMap() );
+      const QgsGeometry expected = seam.second;
+      const QgsGeometry missingOnSelected = expected.difference( selectedBuffer );
+      const QgsGeometry missingOnNeighbor = expected.difference( boundaryOf( neighbor ).buffer( 4.0 * tolerance, 4 ) );
+      if ( expected.isEmpty() || missingOnSelected.isNull() || missingOnNeighbor.isNull()
+           || missingOnSelected.length() > 8.0 * tolerance || missingOnNeighbor.length() > 8.0 * tolerance )
+        return reject( QObject::tr( "移动后相邻区域的共边无法对齐。" ) );
+    }
+    for ( int a = 0; a < newAdjacent.size(); ++a )
+      for ( int b = 0; b < a; ++b )
+      {
+        const QgsGeometry overlap = newAdjacent[a].intersection( newAdjacent[b] );
+        if ( overlap.isNull() || ( overlap.area() > minimumArea && oldAdjacent[a].intersection( oldAdjacent[b] ).area() <= minimumArea ) )
+          return reject( QObject::tr( "移动后原来相邻的区域会产生重叠。" ) );
+      }
   }
   else if ( newAdjacent.size() > 1 )
   {
@@ -2660,29 +3146,101 @@ bool RoofInteraction::modifyRegionVertex( VertexEdit operation, const QgsPointXY
     const QgsGeometry revised = QgsGeometry::unaryUnion( newAdjacent );
     const QgsGeometry change = original.symDifference( revised );
     if ( change.isNull() || change.area() > minimumArea )
-      return false;
+      return reject( QObject::tr( "此编辑会改变相邻区域的覆盖范围。" ) );
     double area = 0.0;
     for ( const QgsGeometry &part : std::as_const( newAdjacent ) )
       area += part.area();
     if ( area - revised.area() > minimumArea )
-      return false;
+      return reject( QObject::tr( "此编辑会让相邻区域重叠。" ) );
   }
 
   const QgsGeometry shape = regionGeometry( updated[mAdjustingRegionIndex].toMap() );
   const QgsGeometry clipped = polygonalPart( mFootprint.intersection( shape ) );
   if ( clipped.isEmpty() )
-    return false;
+    return reject( QObject::tr( "编辑后区域在建筑轮廓内没有有效面积。" ) );
   if ( preview )
   {
     updateRemainder( mFootprint, updated );
     *preview = std::move( updated );
     return true;
   }
+  int selectedIndex = mAdjustingRegionIndex;
+  QSet<QString> dismissed;
+  if ( !filledHole.isEmpty() )
+  {
+    dismissed.insert( geometryValue( filledHole ) );
+    for ( auto it = filledRegions.crbegin(); it != filledRegions.crend(); ++it )
+    {
+      const QString source = updated.at( *it ).toMap().value( QStringLiteral( "detected_source" ) ).toString();
+      if ( !source.isEmpty() )
+        dismissed.insert( source );
+      updated.removeAt( *it );
+      if ( *it < mAdjustingRegionIndex )
+        --selectedIndex;
+    }
+  }
   mAdjustingRegion = clipped;
   setRegions( std::move( updated ) );
+  mAdjustingRegionIndex = selectedIndex;
+  mDismissedDetectedRegions.unite( dismissed );
   updateRegionBoundaries();
   updateStoredRidges();
   return true;
+}
+
+QgsPointXY RoofInteraction::regionDragTarget( QgsMapMouseEvent *event, const QgsPointXY &from ) const
+{
+  const QgsMapSettings &settings = mCanvas->mapSettings();
+  const QgsPointXY cursor = event->originalMapPoint();
+  if ( event->modifiers().testFlag( Qt::ControlModifier ) )
+    return settings.mapToLayerCoordinates( mLayer, cursor );
+
+  const double snapDistance = 8.0 * settings.mapUnitsPerPixel();
+  const double layerTolerance = geometryTolerance( mFootprint );
+  const int footprintPaths = boundaryOf( mFootprint ).asGeometryCollection().size();
+  const QgsMultiPolylineXY mapPaths = mMapRegionBoundary.asMultiPolyline();
+  double vertexDistance = snapDistance;
+  double edgeDistance = snapDistance;
+  std::optional<QgsPointXY> vertex, edge;
+  for ( int part = 0; part < std::min( mapPaths.size(), mBoundaryPaths.size() ); ++part )
+  {
+    const QgsPolylineXY &path = mBoundaryPaths[part];
+    const QgsPolylineXY &mapPath = mapPaths[part];
+    for ( int i = 1; i < std::min( path.size(), mapPath.size() ); ++i )
+    {
+      const QgsPointXY &a = path[i - 1], &b = path[i];
+      if ( a == b || mapPath[i - 1] == mapPath[i] )
+        continue;
+      // Edges incident to the dragged point move with it. The building outline is fixed.
+      if ( part >= footprintPaths && interpolate( a, b, segmentParameter( a, b, from ) ).distance( from ) <= layerTolerance )
+        continue;
+      for ( int endpoint : { i - 1, i } )
+      {
+        const double distance = mapPath[endpoint].distance( cursor );
+        if ( distance <= vertexDistance && path[endpoint].distance( from ) > layerTolerance )
+        {
+          vertexDistance = distance;
+          vertex = path[endpoint];
+        }
+      }
+      const double t = segmentParameter( mapPath[i - 1], mapPath[i], cursor );
+      const double distance = interpolate( mapPath[i - 1], mapPath[i], t ).distance( cursor );
+      if ( distance <= edgeDistance )
+      {
+        const QgsPointXY point = interpolate( a, b, t );
+        if ( point.distance( from ) > layerTolerance )
+        {
+          edgeDistance = distance;
+          edge = point;
+        }
+      }
+    }
+  }
+  if ( vertex )
+    return *vertex;
+  if ( edge )
+    return *edge;
+  return settings.mapToLayerCoordinates( mLayer, event->snapPoint() );
 }
 
 RoofInteraction::RegionPoint RoofInteraction::regionPoint( QgsMapMouseEvent *event ) const
@@ -2901,6 +3459,7 @@ bool RoofInteraction::splitRegions( const QgsPolylineXY &vertices )
       {
         QVariantMap child = region;
         child.insert( QStringLiteral( "wkb" ), geometryValue( piece ) );
+        child.remove( QStringLiteral( "automatic_preview" ) );
         children.append( child );
       }
     }
@@ -2913,25 +3472,99 @@ bool RoofInteraction::splitRegions( const QgsPolylineXY &vertices )
   return split && setRegions( std::move( result ) );
 }
 
+void RoofInteraction::updateInteriorRegions()
+{
+  mInteriorRegions.clear();
+  QVariantList openings;
+  QVector<QgsGeometry> knownRegions;
+  QSet<QString> adoptedSources;
+  for ( const QVariant &value : std::as_const( mRegions ) )
+  {
+    const QVariantMap entry = value.toMap();
+    const QString source = entry.value( QStringLiteral( "detected_source" ) ).toString();
+    if ( !source.isEmpty() )
+      adoptedSources.insert( source );
+    if ( isRoofOpening( entry ) )
+      openings.append( value );
+    else if ( !isRemainder( entry ) )
+      knownRegions.append( regionGeometry( entry ) );
+  }
+  for ( const QVariant &value : std::as_const( mDetectedRegions ) )
+    knownRegions.append( regionGeometry( value.toMap() ) );
+
+  const double minimumArea = areaTolerance( mFootprint );
+  for ( const QVariantList *regions : { &mRegions, &mDetectedRegions } )
+    for ( const QVariant &value : *regions )
+    {
+      const QVariantMap entry = value.toMap();
+      if ( isRemainder( entry ) || isRoofOpening( entry ) )
+        continue;
+      if ( regions == &mDetectedRegions && ( adoptedSources.contains( entry.value( QStringLiteral( "detected_source" ) ).toString() )
+                                             || isDismissedDetectedRegion( entry ) ) )
+        continue;
+      const QgsGeometry owner = regionGeometry( entry );
+      const QgsMultiPolygonXY parts = owner.isMultipart() ? owner.asMultiPolygon() : QgsMultiPolygonXY{ owner.asPolygon() };
+      for ( const QgsPolygonXY &part : parts )
+        for ( int i = 1; i < part.size(); ++i )
+        {
+          QgsGeometry hole = QgsGeometry::fromPolygonXY( { part[i] } );
+          if ( hole.area() <= minimumArea || !mFootprint.contains( hole ) )
+            continue;
+          if ( parts.size() > 1 )
+            hole = polygonalPart( hole.difference( owner ) );
+          const auto available = uncoveredRegion( std::move( hole ), openings );
+          if ( !available || available->area() <= minimumArea || !available->isGeosValid()
+               || std::any_of( knownRegions.cbegin(), knownRegions.cend(), [&]( const QgsGeometry &known ) {
+                    return sameRegionGeometry( known, *available );
+                  } ) )
+            continue;
+          const QgsGeometry outline = polygonalPart( *available );
+          QVariantMap inner = regionValue( outline, mBaseHeight );
+          inner.insert( QStringLiteral( "detected_source" ), QStringLiteral( "auto:inner:%1" ).arg( inner.value( QStringLiteral( "wkb" ) ).toString() ) );
+          if ( isPartition( value ) )
+            inner.insert( QStringLiteral( "partition" ), true );
+          mInteriorRegions.append( std::move( inner ) );
+          knownRegions.append( outline );
+        }
+    }
+}
+
 void RoofInteraction::updateRegionBoundaries()
 {
+  updateInteriorRegions();
   mBoundaryOutline.reset();
   mBoundaryHighlight.reset();
   mRegionBoundary = {};
   mMapRegionBoundary = {};
   mBoundaryPaths.clear();
   const bool drawingRegion = mUi.drawRegionCheckBox->isChecked();
-  if ( ( !drawingRegion && !mUi.drawRidgeCheckBox->isChecked() ) || !mCanvas || !mLayer || mFootprint.isEmpty() )
+  const bool hasBoundaries = !mRegions.isEmpty() || !mDetectedRegions.isEmpty();
+  if ( !mRegionBoundariesVisible || !mCanvas || !mLayer || mFootprint.isEmpty()
+       || ( !drawingRegion && !mUi.drawRidgeCheckBox->isChecked() && !hasBoundaries ) )
     return;
 
   QVector<QgsGeometry> lines;
-  if ( drawingRegion )
+  if ( drawingRegion || hasBoundaries )
     lines = boundaryOf( mFootprint ).asGeometryCollection();
-  for ( const QVariant &value : std::as_const( mRegions ) )
+  QSet<QString> shown;
+  // An interior candidate reuses the owner's inner boundary and any opening edges.
+  for ( const QVariantList *regions : { &mRegions, &mDetectedRegions } )
   {
-    const QgsGeometry region = regionGeometry( value.toMap() );
-    if ( !region.isEmpty() && ( !drawingRegion || !region.isGeosEqual( mFootprint ) ) )
-      lines += boundaryOf( region ).asGeometryCollection();
+    for ( const QVariant &value : *regions )
+    {
+      const QVariantMap entry = value.toMap();
+      const QString key = entry.value( QStringLiteral( "wkb" ) ).toString();
+      const QString source = entry.value( QStringLiteral( "detected_source" ) ).toString();
+      if ( regions == &mRegions && !source.isEmpty() )
+        shown.insert( source );
+      if ( shown.contains( key )
+           || ( regions == &mDetectedRegions && ( shown.contains( source ) || isDismissedDetectedRegion( entry ) ) ) )
+        continue;
+      shown.insert( key );
+      const QgsGeometry region = regionGeometry( entry );
+      if ( !region.isEmpty() && !region.isGeosEqual( mFootprint ) )
+        lines += boundaryOf( region ).asGeometryCollection();
+    }
   }
   mRegionBoundary = QgsGeometry::collectGeometry( lines );
   mBoundaryPaths = mRegionBoundary.asMultiPolyline();
@@ -2982,7 +3615,7 @@ void RoofInteraction::setRidgeDrawing( bool enabled )
     updateRegionBoundaries();
     return;
   }
-  if ( mRegions.isEmpty() )
+  if ( mRegions.isEmpty() && !hasDetectedRegions() )
   {
     mUi.drawRidgeCheckBox->setChecked( false );
     message( QObject::tr( "请先绘制区域，或在区域绘制模式下按 Shift＋右键选择整个轮廓。" ), Qgis::MessageLevel::Warning );
@@ -2997,7 +3630,7 @@ void RoofInteraction::setRidgeDrawing( bool enabled )
     updateRidgeOutline();
   if ( mCanvas )
     mCanvas->setFocus();
-  message( QObject::tr( "左键画屋脊，右键完成并根据点云微调。两端贴边画双坡，内部两点画四面坡，可画一个折点。" ) );
+  message( QObject::tr( "左键画屋脊，右键或 Enter 完成并根据点云微调。两端贴边画双坡，内部两点画四面坡，可画一个折点。" ) );
 }
 
 void RoofInteraction::cancelRidge()
@@ -3066,18 +3699,14 @@ bool RoofInteraction::pressRidge( QgsMapMouseEvent *event )
       return true;
     }
 
-    int index = selected >= 0 ? selected : regionAt( mapPoint, -1, true, false );
-    if ( index >= 0 && mAdjustingRidge && !refit && !manual )
+    const QgsGeometry point = QgsGeometry::fromPointXY( settings.mapToLayerCoordinates( mLayer, mapPoint ) );
+    const double snapPixels = event->modifiers().testFlag( Qt::ControlModifier ) ? 0.0 : 8.0;
+    int index = selected >= 0 ? selected : regionAt( mapPoint, -1, false, false );
+    if ( index < 0 )
+      index = adoptDetectedRegion( point, DetectedRegionHit::LocalSurface, snapPixels );
+    if ( index < 0 && snapPixels > 0.0 )
     {
-      mUi.drawRegionCheckBox->setChecked( true );
-      selectRegion( index );
-      editRegionVertex( event );
-      return true;
-    }
-    if ( index < 0 && !event->modifiers().testFlag( Qt::ControlModifier ) )
-    {
-      const QgsGeometry point = QgsGeometry::fromPointXY( settings.mapToLayerCoordinates( mLayer, mapPoint ) );
-      double nearest = 8.0 * settings.mapUnitsPerPixel();
+      double nearest = snapPixels * settings.mapUnitsPerPixel();
       for ( int regionIndex = mRegions.size() - 1; regionIndex >= 0; --regionIndex )
       {
         const QVariantMap entry = mRegions[regionIndex].toMap();
@@ -3098,8 +3727,17 @@ bool RoofInteraction::pressRidge( QgsMapMouseEvent *event )
         }
       }
     }
-    if ( index == mRidgeRegion && mAdjustingRidge && !refit && !manual )
+    if ( index < 0 )
+      index = regionAt( mapPoint, -1, true, false );
+    if ( index < 0 )
+      index = adoptDetectedRegion( point, DetectedRegionHit::Surface, snapPixels );
+    if ( index >= 0 && mAdjustingRidge && !refit && !manual )
+    {
+      mUi.drawRegionCheckBox->setChecked( true );
+      selectRegion( index );
+      editRegionVertex( event );
       return true;
+    }
     if ( !selectRidgeRegion( index ) )
     {
       message( QObject::tr( "请在绘制区域内或边界附近落下第一点。" ), Qgis::MessageLevel::Warning );
@@ -3566,14 +4204,14 @@ bool RoofInteraction::release( QgsMapMouseEvent *event )
     mVertexPreview.reset();
     if ( dragged && mMovingVertex )
     {
-      const QgsPointXY to = mCanvas->mapSettings().mapToLayerCoordinates( mLayer, event->snapPoint() );
-      if ( modifyRegionVertex( VertexEdit::Move, *mMovingVertex, to ) )
-      {
-        mMovingVertex.reset();
+      const QgsPointXY to = regionDragTarget( event, *mMovingVertex );
+      QString failure;
+      const bool changed = modifyRegionVertex( VertexEdit::Move, *mMovingVertex, to, nullptr, &failure );
+      mMovingVertex.reset();
+      if ( changed )
         mChanged();
-      }
-      else
-        message( QObject::tr( "无法移动到此处。请检查轮廓、相邻区域和屋脊的位置。" ), Qgis::MessageLevel::Warning );
+      else if ( !failure.isEmpty() )
+        message( failure, Qgis::MessageLevel::Warning );
     }
     updateOutline();
     if ( wasPreviewing )
@@ -3697,7 +4335,7 @@ void RoofInteraction::move( QgsMapMouseEvent *event )
   if ( mVertexPress && mMovingVertex && event->buttons().testFlag( Qt::LeftButton )
        && ( mVertexPreview || ( event->originalPixelPoint() - *mVertexPress ).manhattanLength() >= QApplication::startDragDistance() ) )
   {
-    mVertexPreview = mCanvas->mapSettings().mapToLayerCoordinates( mLayer, event->snapPoint() );
+    mVertexPreview = regionDragTarget( event, *mMovingVertex );
     updateOutline();
     notifyPreviewChanged();
     return;
@@ -3739,10 +4377,10 @@ bool RoofInteraction::wheel( QWheelEvent *event )
   if ( event->angleDelta().y() == 0 )
     return false;
   QDoubleSpinBox *elevation = nullptr;
-  if ( !mAdjustingRegion.isEmpty() )
-    elevation = mUi.eavesElevationSpinBox;
-  else if ( mAdjustingRidge )
+  if ( mAdjustingRidge )
     elevation = mUi.roofLiftHeightSpinBox;
+  else if ( hasSelectedRegion() )
+    elevation = mUi.eavesElevationSpinBox;
   if ( !elevation )
     return false;
   elevation->setValue( elevation->value() + elevation->singleStep() * event->angleDelta().y() / 120.0 );
@@ -3792,6 +4430,11 @@ bool RoofInteraction::keyPress( QKeyEvent *event )
   const bool finish = key == Qt::Key_Return || key == Qt::Key_Enter;
   if ( mUi.drawRidgeCheckBox->isChecked() )
   {
+    if ( finish && !mAdjustingRidge && !mRidgeVertices.isEmpty() )
+    {
+      startRidgeAdjustment();
+      return true;
+    }
     if ( key == Qt::Key_Delete && mAdjustingRidge )
     {
       deleteSelectedRoofShape();
@@ -3817,8 +4460,18 @@ bool RoofInteraction::keyPress( QKeyEvent *event )
   if ( key == Qt::Key_Delete && mAdjustingRegionIndex >= 0 )
   {
     QVariantList regions = mRegions;
+    const QVariantMap removed = regions[mAdjustingRegionIndex].toMap();
     regions.removeAt( mAdjustingRegionIndex );
-    setRegions( std::move( regions ) );
+    if ( !setRegions( std::move( regions ) ) )
+      return true;
+    const QString dismissed = removed.value( QStringLiteral( "detected_source" ), removed.value( QStringLiteral( "wkb" ) ) ).toString();
+    if ( !dismissed.isEmpty() )
+      mDismissedDetectedRegions.insert( dismissed );
+    if ( dismissed.startsWith( QStringLiteral( "auto:inner:" ) ) )
+    {
+      // An edited inner ring can produce a candidate with a new source key.
+      mDismissedDetectedRegions.insert( removed.value( QStringLiteral( "wkb" ) ).toString() );
+    }
     cancelDraft();
     updateRegionBoundaries();
     updateStoredRidges();
@@ -3861,9 +4514,9 @@ void RoofInteraction::updateOutline( const QgsPointXY *cursor, const QVector<Reg
   mUi.slopeConnectionCheckBox->setChecked( canConnect && connectionUpper == pair.upper );
   mUi.slopeConnectionCheckBox->setEnabled( canConnect );
   if ( canConnect )
-    mUi.slopeConnectionCheckBox->setToolTip( QObject::tr( "选中上表面并勾选后，坡面延伸到整个建筑轮廓。贴边的一侧保留垂直面。" ) );
+    mUi.slopeConnectionCheckBox->setToolTip( QObject::tr( "将上表面用坡面连接到整栋建筑外轮廓。" ) );
   else
-    mUi.slopeConnectionCheckBox->setToolTip( QObject::tr( "请选中建筑轮廓内要作为棱台上表面的平面。" ) );
+    mUi.slopeConnectionCheckBox->setToolTip( QObject::tr( "请选中建筑轮廓内的一个平面作为上表面。" ) );
   if ( !mUi.drawRegionCheckBox->isChecked() || !mCanvas || !mLayer )
   {
     mOutline.reset();
@@ -3924,6 +4577,14 @@ void RoofInteraction::message( const QString &text, Qgis::MessageLevel level ) c
 {
   if ( mIface )
     mIface->messageBar()->pushMessage( QObject::tr( "屋顶编辑" ), text, level, 5 );
+}
+
+BuildingRoof::MeshResult RoofInteraction::buildFootprintPreview( const QgsGeometry &geometry, double height )
+{
+  RoofModelSettings::Selection outline;
+  outline.regionBaseHeight = std::isfinite( height ) && height > 0.0 ? height : 3.0;
+  outline.regions.append( regionValue( geometry, outline.regionBaseHeight ) );
+  return build( geometry, outline );
 }
 
 BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, const RoofModelSettings::Selection &selection )
@@ -4000,7 +4661,7 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
     QgsGeometry &cut = verticalCuts[vertical.lower];
     cut = cut.isEmpty() ? vertical.top : cut.combine( vertical.top );
   }
-  const bool connectedToWhole = connected.upper >= 0
+  const bool connectedBySlope = connected.upper >= 0
                                 && selection.regions[connected.upper].toMap().value( QStringLiteral( "slope_connection" ) ).toBool();
   for ( int index = 0; index < selection.regions.size(); ++index )
   {
@@ -4009,10 +4670,12 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
     const QVariantMap region = selection.regions[index].toMap();
     if ( isRoofOpening( region ) )
       continue;
+    if ( connectedBySlope && isFrustumPlane( region ) && isWholeRegion( footprint, region ) )
+      continue;
     QgsGeometry outline = regionGeometry( region );
     const double height = region.value( QStringLiteral( "height" ) ).toDouble();
     // Planes enclosing the chosen top are intermediate levels of the same roof.
-    if ( connectedToWhole && isFrustumPlane( region ) && !outline.isEmpty()
+    if ( connectedBySlope && !isAutomaticRegion( region ) && isFrustumPlane( region ) && !outline.isEmpty()
          && connected.outline.contains( outline ) && outline.contains( connected.top )
          && ( outline.area() - connected.top.area() > areaTolerance( outline ) || outline.isGeosEqual( connected.top ) ) )
       continue;
@@ -4047,7 +4710,11 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
       try
       {
         const QgsGeometry support = storedGeometry( region, QStringLiteral( "ridge_support" ) );
-        if ( !addRidgeFacets( roofPatch, support.isEmpty() ? outline : support, ridge.asPolyline(), region.value( QStringLiteral( "ridge_lift" ) ).toDouble(),
+        const auto vertices = ridge.asPolyline();
+        QgsGeometry ridgeOutline = support.isEmpty() ? outline : support;
+        if ( ridgeOutline.isMultipart() )
+          ridgeOutline = ridgeComponent( ridgeOutline, vertices );
+        if ( ridgeOutline.isEmpty() || !addRidgeFacets( roofPatch, ridgeOutline, vertices, region.value( QStringLiteral( "ridge_lift" ) ).toDouble(),
                               storedRidgeType( region ), storedGableWidths( region ) ) )
         {
           result.error = QObject::tr( "无法根据保存的屋脊线生成坡面，请检查屋脊线位置。" );
@@ -4091,9 +4758,12 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
   const QgsGeometry difference = footprint.difference( covered );
   if ( difference.isNull() )
     return result;
-  const QgsGeometry remaining = polygonalPart( difference );
-  if ( !remaining.isEmpty() )
-    patches.append( { remaining, boundaryOf( remaining ), selection.regionBaseHeight, {}, {}, {} } );
+  // The original building remains under the unedited part of the footprint.
+  // Do not grow edited roof patches into that part, even across a small gap.
+  const QgsGeometry originalTop = polygonalPart( difference );
+  if ( !originalTop.isEmpty() )
+    patches.append( { originalTop, boundaryOf( originalTop ), selection.regionBaseHeight, {}, {}, {} } );
+  const auto faces = roofFaces( patches, footprint.boundingBox().center() );
 
   double floor = 0.0;
   for ( const RoofPatch &patch : std::as_const( patches ) )
@@ -4110,19 +4780,25 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
     floor -= 0.1;
   try
   {
-    if ( !appendSurface( result.mesh, footprint, floor, false ) )
-      return result;
+    QVector<RoofPatch> visiblePatches;
+    const double grid = 2.0 * geometryTolerance( footprint );
+    if ( !faces || !buildRoofEnvelope( result.mesh, *faces, footprint, floor, grid, visiblePatches ) )
+    {
+      result.mesh = {};
+      visiblePatches.clear();
+      if ( !faces || !buildRoofEnvelope( result.mesh, *faces, footprint, floor, 4.0 * grid, visiblePatches ) )
+      {
+        result.error = QObject::tr( "无法闭合相交屋面的网格，请检查绘制区域边界。" );
+        return result;
+      }
+    }
     for ( const RoofPatch &patch : std::as_const( patches ) )
     {
-      if ( !appendPatch( result.mesh, patch ) )
-        return result;
       result.mesh.structureLines += patch.slopeLines;
       if ( patch.slopeLines.isEmpty() )
         appendPlaneCreases( result.mesh, patch );
     }
-    if ( !patches.isEmpty() && !appendRoofWalls( result.mesh, patches, floor, geometryTolerance( footprint ) ) )
-      return result;
-    appendFootprintLines( result.mesh, footprint, patches, floor );
+    appendFootprintLines( result.mesh, footprint, visiblePatches, floor );
   }
   catch ( const QgsNotSupportedException & )
   {

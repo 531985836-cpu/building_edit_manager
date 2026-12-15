@@ -24,6 +24,7 @@ set(buildingeditmanager_SRCS
   roofaccuracy.cpp
   roofaccuracy.h
   roofmodelpipeline.cpp
+  roofregions.cpp
   buildingroof.cpp
 )
 

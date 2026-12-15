@@ -179,6 +179,36 @@
         </property>
        </widget>
       </item>
+      <item row="5" column="0">
+       <widget class="QLabel" name="regionDiagnosticsLabel">
+        <property name="text">
+         <string>分区诊断</string>
+        </property>
+        <property name="buddy">
+         <cstring>regionDiagnosticsComboBox</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="1">
+       <widget class="QComboBox" name="regionDiagnosticsComboBox">
+        <property name="toolTip">
+         <string>查看本次分区的中间结果。切回绘制区域即可继续在画布上编辑。</string>
+        </property>
+        <property name="sizeAdjustPolicy">
+         <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+        </property>
+        <property name="minimumContentsLength">
+         <number>16</number>
+        </property>
+       </widget>
+      </item>
+      <item row="6" column="0" colspan="2">
+       <widget class="QLabel" name="regionDiagnosticsStatus">
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>

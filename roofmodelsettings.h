@@ -7,9 +7,20 @@
 #include <qgsproject.h>
 #include <qgsvectorlayer.h>
 #include <QVariantMap>
+#include <cmath>
 
 namespace RoofModelSettings
 {
+  inline constexpr char BuildingHeightFieldProperty[] = "buildingEditManagerHeightField";
+
+  inline double sourceBuildingHeight( const QgsFeature &building, const QString &field, double fallback )
+  {
+    if ( building.fields().lookupField( field ) < 0 )
+      return fallback;
+    const double height = building.attribute( field ).toDouble();
+    return std::isfinite( height ) && height > 0.0 ? height : fallback;
+  }
+
   enum class Type { None, Gabled, Hipped, BrokenGabled, Apex, Barrel, Dome, Frustum, Relief };
 
   struct Selection
@@ -18,13 +29,15 @@ namespace RoofModelSettings
     QString pointCloudLayerId;
     QVariantList regions;
     double regionBaseHeight = 3.0;
-
+    bool preview = false;
+    QStringList dismissedDetectedRegions;
     bool hasRoof() const { return type != Type::None || !regions.isEmpty(); }
 
     bool operator==( const Selection &other ) const
     {
       return type == other.type && pointCloudLayerId == other.pointCloudLayerId
-             && regions == other.regions && ( regions.isEmpty() || regionBaseHeight == other.regionBaseHeight );
+             && regions == other.regions && dismissedDetectedRegions == other.dismissedDetectedRegions
+             && ( regions.isEmpty() || regionBaseHeight == other.regionBaseHeight );
     }
   };
 
@@ -65,6 +78,8 @@ namespace RoofModelSettings
       values.insert( QStringLiteral( "regions" ), selection.regions );
       values.insert( QStringLiteral( "region_base_height" ), selection.regionBaseHeight );
     }
+    if ( !selection.dismissedDetectedRegions.isEmpty() )
+      values.insert( QStringLiteral( "dismissed_detected_regions" ), selection.dismissedDetectedRegions );
     return values;
   }
 
@@ -73,7 +88,9 @@ namespace RoofModelSettings
     return { typeFromId( values.value( QStringLiteral( "type" ) ).toString() ),
              values.value( QStringLiteral( "point_cloud" ) ).toString(),
              values.value( QStringLiteral( "regions" ) ).toList(),
-             values.value( QStringLiteral( "region_base_height" ), 3.0 ).toDouble() };
+             values.value( QStringLiteral( "region_base_height" ), 3.0 ).toDouble(),
+             false,
+             values.value( QStringLiteral( "dismissed_detected_regions" ) ).toStringList() };
   }
 
   inline QString propertyKey( QgsFeatureId fid )
@@ -175,7 +192,11 @@ namespace RoofModelSettings
       return {};
     const QVariantMap preview = layer->property( previewKey() ).toMap();
     if ( includePreview && !preview.isEmpty() && preview.value( QStringLiteral( "building_fid" ) ).toLongLong() == fid )
-      return fromMap( preview );
+    {
+      auto selection = fromMap( preview );
+      selection.preview = true;
+      return selection;
+    }
     const QVariant saved = layer->customProperty( propertyKey( fid ) );
     if ( saved.isValid() )
       return fromMap( saved.toMap() );

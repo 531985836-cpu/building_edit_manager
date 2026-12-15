@@ -34,8 +34,11 @@ namespace
   }
 
   void collectNodes( const QgsPointCloudIndex &index, const QgsPointCloudNodeId &id,
-                     const QgsRectangle &extent, QList<QgsPointCloudNodeId> &nodes )
+                     const QgsRectangle &extent, QList<QgsPointCloudNodeId> &nodes,
+                     const std::function<bool()> &canceled )
   {
+    if ( canceled && canceled() )
+      return;
     const QgsRectangle bounds = QgsPointCloudNode::bounds( index.rootNodeBounds(), id ).toRectangle();
     if ( !bounds.isNull() && !extent.intersects( bounds ) )
       return;
@@ -43,7 +46,90 @@ namespace
     if ( node.pointCount() != 0 )
       nodes.append( id );
     for ( const QgsPointCloudNodeId &child : node.children() )
-      collectNodes( index, child, extent, nodes );
+      collectNodes( index, child, extent, nodes, canceled );
+  }
+
+  QVector<BuildingRoof::RoofSample> readSamples( QgsPointCloudIndex index, const QgsGeometry &geometry,
+                                                bool allElevations, bool &complete,
+                                                const std::function<bool()> &canceled = {} )
+  {
+    complete = false;
+    if ( !index.isValid() || !index.root().isValid() || !index.hasNode( index.root() ) )
+      return {};
+    QgsPointCloudAttributeCollection requestedAttributes;
+    const QgsPointCloudAttributeCollection availableAttributes = index.attributes();
+    for ( const QString &name : { QStringLiteral( "X" ), QStringLiteral( "Y" ), QStringLiteral( "Z" ) } )
+    {
+      int offset = 0;
+      const QgsPointCloudAttribute *attribute = availableAttributes.find( name, offset );
+      if ( !attribute )
+        return {};
+      requestedAttributes.push_back( *attribute );
+    }
+
+    const QgsRectangle extent = geometry.boundingBox();
+    QList<QgsPointCloudNodeId> nodes;
+    collectNodes( index, index.root(), extent, nodes, canceled );
+    QgsPointCloudRequest request;
+    request.setFilterRect( extent );
+    request.setIgnoreIndexFilterEnabled( allElevations );
+    request.setAttributes( requestedAttributes );
+    QgsGeos footprint( geometry.constGet() );
+    footprint.prepareGeometry();
+    QVector<BuildingRoof::RoofSample> collected;
+    complete = true;
+    for ( const QgsPointCloudNodeId &node : nodes )
+    {
+      if ( canceled && canceled() )
+      {
+        complete = false;
+        return {};
+      }
+      std::unique_ptr<QgsPointCloudBlock> block = index.nodeData( node, request );
+      if ( !block )
+      {
+        complete = false;
+        continue;
+      }
+      const QgsPointCloudAttributeCollection attributes = block->attributes();
+      int xOffset = 0, yOffset = 0, zOffset = 0;
+      const QgsPointCloudAttribute *xAttribute = attributes.find( QStringLiteral( "X" ), xOffset );
+      const QgsPointCloudAttribute *yAttribute = attributes.find( QStringLiteral( "Y" ), yOffset );
+      const QgsPointCloudAttribute *zAttribute = attributes.find( QStringLiteral( "Z" ), zOffset );
+      if ( !xAttribute || !yAttribute || !zAttribute )
+      {
+        complete = false;
+        continue;
+      }
+      const int recordSize = attributes.pointRecordSize();
+      const QgsVector3D scale = block->scale();
+      const QgsVector3D offset = block->offset();
+      for ( int i = 0; i < block->pointCount(); ++i )
+      {
+        if ( i % 4096 == 0 && canceled && canceled() )
+        {
+          complete = false;
+          return {};
+        }
+        double x = 0.0, y = 0.0, z = 0.0;
+        QgsPointCloudAttribute::getPointXYZ( block->data(), i, recordSize,
+                                             xOffset, xAttribute->type(), yOffset, yAttribute->type(), zOffset, zAttribute->type(),
+                                             scale, offset, x, y, z );
+        if ( !std::isfinite( x ) || !std::isfinite( y ) || !std::isfinite( z )
+             || ( !allElevations && z < 0.0 ) || !extent.contains( x, y ) )
+          continue;
+        const QgsPoint point( x, y, z );
+        if ( !( allElevations ? footprint.intersects( &point ) : footprint.contains( x, y ) ) )
+          continue;
+        collected.append( { point } );
+      }
+    }
+    if ( canceled && canceled() )
+    {
+      complete = false;
+      return {};
+    }
+    return collected;
   }
 
   // Keep one cloud crop, but retain completed meshes across footprint changes within a memory budget.
@@ -129,60 +215,8 @@ namespace
         if ( !index.isValid() || !index.root().isValid() || !index.hasNode( index.root() ) )
           return false;
 
-        QgsPointCloudAttributeCollection requestedAttributes;
-        const QgsPointCloudAttributeCollection availableAttributes = index.attributes();
-        for ( const QString &name : { QStringLiteral( "X" ), QStringLiteral( "Y" ), QStringLiteral( "Z" ) } )
-        {
-          int offset = 0;
-          const QgsPointCloudAttribute *attribute = availableAttributes.find( name, offset );
-          if ( !attribute )
-            return false;
-          requestedAttributes.push_back( *attribute );
-        }
-
-        const QgsRectangle extent = geometry.boundingBox();
-        QList<QgsPointCloudNodeId> nodes;
-        collectNodes( index, index.root(), extent, nodes );
-        QgsPointCloudRequest request;
-        request.setFilterRect( extent );
-        request.setAttributes( requestedAttributes );
-        QgsGeos footprint( geometry.constGet() );
-        footprint.prepareGeometry();
-        QVector<BuildingRoof::RoofSample> collected;
-        bool complete = true;
-        for ( const QgsPointCloudNodeId &node : nodes )
-        {
-          std::unique_ptr<QgsPointCloudBlock> block = index.nodeData( node, request );
-          if ( !block )
-          {
-            complete = false;
-            continue;
-          }
-          const QgsPointCloudAttributeCollection attributes = block->attributes();
-          int xOffset = 0, yOffset = 0, zOffset = 0;
-          const QgsPointCloudAttribute *xAttribute = attributes.find( QStringLiteral( "X" ), xOffset );
-          const QgsPointCloudAttribute *yAttribute = attributes.find( QStringLiteral( "Y" ), yOffset );
-          const QgsPointCloudAttribute *zAttribute = attributes.find( QStringLiteral( "Z" ), zOffset );
-          if ( !xAttribute || !yAttribute || !zAttribute )
-          {
-            complete = false;
-            continue;
-          }
-          const int recordSize = attributes.pointRecordSize();
-          const QgsVector3D scale = block->scale();
-          const QgsVector3D offset = block->offset();
-          for ( int i = 0; i < block->pointCount(); ++i )
-          {
-            double x = 0.0, y = 0.0, z = 0.0;
-            QgsPointCloudAttribute::getPointXYZ( block->data(), i, recordSize,
-                                                 xOffset, xAttribute->type(), yOffset, yAttribute->type(), zOffset, zAttribute->type(),
-                                                 scale, offset, x, y, z );
-            if ( !std::isfinite( x ) || !std::isfinite( y ) || !std::isfinite( z ) || z < 0.0
-                 || !extent.contains( x, y ) || !footprint.contains( x, y ) )
-              continue;
-            collected.append( BuildingRoof::RoofSample{ QgsPoint( x, y, z ) } );
-          }
-        }
+        bool complete = false;
+        QVector<BuildingRoof::RoofSample> collected = readSamples( std::move( index ), geometry, false, complete );
         if ( readRevision != revision )
           return false;
         samples = collected;
@@ -214,6 +248,12 @@ QVector<BuildingRoof::RoofSample> RoofModelPipeline::collectSamples( const QgsGe
   const bool ready = entry.prepare( geometry, pointCloudLayerId );
   if ( complete ) *complete = ready && entry.loaded;
   return ready ? entry.samples : QVector<BuildingRoof::RoofSample>();
+}
+
+QVector<BuildingRoof::RoofSample> RoofModelPipeline::collectFootprintSamples( const QgsGeometry &geometry, QgsPointCloudIndex index,
+                                                                           bool &complete, const std::function<bool()> &canceled )
+{
+  return readSamples( std::move( index ), geometry, true, complete, canceled );
 }
 
 BuildingRoof::MeshResult RoofModelPipeline::build( const QgsGeometry &geometry, const RoofModelSettings::Selection &selection )

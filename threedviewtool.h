@@ -158,6 +158,7 @@ class ThreeDViewTool : public QgsMapTool
     QMap<QString, QgsVectorLayer *> mTempLayersMap;
     QgsFeatureIds mPendingFeatureUpdates;
     QTimer *mFeatureUpdateTimer = nullptr;
+    QPointer<QgsVectorLayer> mPreviewLayer;
     QgsFeatureIds mPreviewFids;
     QgsFeatureId mRoofPreviewFid = FID_NULL;
     QPointer<Qt3DCore::QEntity> mPreviewEntity = nullptr;

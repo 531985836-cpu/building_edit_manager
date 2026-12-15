@@ -50,6 +50,7 @@
 #include <qgs3dmapcanvas.h>
 #include <qgs3dmapsettings.h>
 #include <qgs3dmapscene.h>
+#include <qgscameracontroller.h>
 #include <qgsabstract3dengine.h>
 #include <qgsvector3d.h>
 #include <qgsnullsymbolrenderer.h>
@@ -221,7 +222,10 @@ void ThreeDViewTool::cleanup3DState()
   clearRoofSegmentationLayer();
 
   if ( mActiveLayer )
+  {
+    mActiveLayer->setProperty( RoofModelSettings::BuildingHeightFieldProperty, QVariant() );
     disconnect( mActiveLayer, nullptr, this, nullptr );
+  }
 
   if ( mTempLayer )
   {
@@ -755,9 +759,7 @@ void ThreeDViewTool::updateWireframeLayer( QgsVectorLayer *layer, QgsFeatureId f
     return;
   }
 
-  double h = feature.attribute( mSelectedHeightField ).toDouble();
-  if ( h <= 0 )
-    h = 5.0;
+  const double h = RoofModelSettings::sourceBuildingHeight( feature, mSelectedHeightField, 10.0 );
 
   const MeshData mesh = buildMeshForFeature( feature, h );
   updateWireframeLayerFromMesh( mesh, fid );
@@ -789,7 +791,9 @@ void ThreeDViewTool::removeTempFeatures( const QgsFeatureIds &fids )
 
 MeshData ThreeDViewTool::buildMeshForFeature( const QgsFeature &feature, double height )
 {
-  const RoofModelSettings::Selection selection = RoofModelSettings::read( mActiveLayer, feature.id() );
+  RoofModelSettings::Selection selection = RoofModelSettings::read( mActiveLayer, feature.id() );
+  if ( !mSelectedHeightField.isEmpty() )
+    selection.regionBaseHeight = height;
   if ( selection.hasRoof() )
   {
     const BuildingRoof::MeshResult result = RoofModelPipeline::build( feature.geometry(), selection );
@@ -942,28 +946,51 @@ bool ThreeDViewTool::renderPreview( QgsVectorLayer *layer, const QgsFeatureIds &
   if ( !layer || !mIface || fids.isEmpty() )
     return false;
 
-  Qgs3DMapCanvas *activeCanvas3D = mIface->mapCanvases3D().isEmpty()
-                                     ? mIface->createNewMapCanvas3D( tr( "3D Preview" ) )
-                                     : mIface->mapCanvases3D().first();
+  const auto canvases = mIface->mapCanvases3D();
+  Qgs3DMapCanvas *activeCanvas3D = canvases.isEmpty() ? nullptr : canvases.first();
+  if ( roofFid != FID_NULL )
+  {
+    activeCanvas3D = nullptr;
+    for ( Qgs3DMapCanvas *canvas : canvases )
+    {
+      if ( !canvas || !canvas->mapSettings() || canvas->mapSettings()->sceneMode() != Qgis::SceneMode::Local || !canvas->scene() )
+        continue;
+      if ( mPreviewEntity && mPreviewEntity->parent() == canvas->scene() && canvas->isVisible() )
+      {
+        activeCanvas3D = canvas;
+        break;
+      }
+      if ( !activeCanvas3D && canvas->isVisible() )
+        activeCanvas3D = canvas;
+    }
+  }
+  if ( !activeCanvas3D )
+    activeCanvas3D = mIface->createNewMapCanvas3D( tr( "3D Preview" ) );
   if ( !activeCanvas3D || !activeCanvas3D->mapSettings() || !activeCanvas3D->scene() )
     return false;
 
-  const bool wireframe = roofFid != FID_NULL && mBuildingTriangleMeshMode && mWireframeFid == roofFid;
+  const bool beginRoofEdit = roofFid != FID_NULL
+                             && ( !mPreviewEntity || mPreviewEntity->parent() != activeCanvas3D->scene()
+                                  || layer != mPreviewLayer || mRoofPreviewFid != roofFid );
+
+  const bool wireframe = roofFid != FID_NULL && layer == mActiveLayer && mBuildingTriangleMeshMode && mWireframeFid == roofFid;
   const QVector<float> raw = previewVertexData( layer, *activeCanvas3D->mapSettings(), meshes, wireframe );
   if ( raw.isEmpty() )
     return false;
 
-  const QgsFeatureIds previous = mPreviewFids;
+  const QgsFeatureIds previouslyHidden = mPreviewLayer && mPreviewLayer == mActiveLayer ? mPreviewFids : QgsFeatureIds{};
   ensurePreviewEntity( activeCanvas3D->scene() );
   if ( !mPreviewEntity || !mPreviewRenderer || !mPreviewVertexBuffer || !mPreviewPositionAttribute || !mPreviewNormalAttribute || !mPreviewMaterial )
     return false;
 
+  mPreviewLayer = layer;
   mPreviewFids = fids;
   mRoofPreviewFid = roofFid;
-  if ( previous != fids )
+  const QgsFeatureIds nowHidden = layer == mActiveLayer ? fids : QgsFeatureIds{};
+  if ( mTempLayer && previouslyHidden != nowHidden )
   {
-    removeTempFeatures( fids - previous );
-    for ( QgsFeatureId fid : previous - fids )
+    removeTempFeatures( nowHidden - previouslyHidden );
+    for ( QgsFeatureId fid : previouslyHidden - nowHidden )
       applyFeature3DUpdate( fid );
   }
 
@@ -990,6 +1017,24 @@ bool ThreeDViewTool::renderPreview( QgsVectorLayer *layer, const QgsFeatureIds &
   mPreviewNormalAttribute->setCount( vertexCount );
   mPreviewRenderer->setVertexCount( vertexCount );
   mPreviewEntity->setEnabled( true );
+  if ( beginRoofEdit && activeCanvas3D->cameraController() )
+  {
+    QVector3D minimum( raw[0], raw[1], raw[2] );
+    QVector3D maximum = minimum;
+    for ( int i = 6; i < raw.size(); i += 6 )
+    {
+      minimum.setX( std::min( minimum.x(), raw[i] ) );
+      minimum.setY( std::min( minimum.y(), raw[i + 1] ) );
+      minimum.setZ( std::min( minimum.z(), raw[i + 2] ) );
+      maximum.setX( std::max( maximum.x(), raw[i] ) );
+      maximum.setY( std::max( maximum.y(), raw[i + 1] ) );
+      maximum.setZ( std::max( maximum.z(), raw[i + 2] ) );
+    }
+    const QVector3D center = ( minimum + maximum ) * 0.5f;
+    const float aspectCorrection = std::max( 1.0f, static_cast<float>( activeCanvas3D->height() ) / std::max( 1, activeCanvas3D->width() ) );
+    const float distance = std::max( 16.0f, 2.1f * ( maximum - minimum ).length() * aspectCorrection );
+    activeCanvas3D->cameraController()->setLookingAtPoint( QgsVector3D( center.x(), center.y(), center.z() ), distance, 38.0f, -25.0f );
+  }
   return true;
 }
 
@@ -1005,6 +1050,7 @@ void ThreeDViewTool::clearPreviewEntity()
   mPreviewMaterial = nullptr;
   mPreviewLineMaterial = nullptr;
   mPreviewEntity = nullptr;
+  mPreviewLayer.clear();
   mPreviewFids.clear();
   mRoofPreviewFid = FID_NULL;
 
@@ -1060,6 +1106,7 @@ void ThreeDViewTool::confirmSelection()
     return;
 
   mSelectedHeightField = mUI.comboBox->currentText();
+  mActiveLayer->setProperty( RoofModelSettings::BuildingHeightFieldProperty, mSelectedHeightField );
   mWidget->hide();
 
   if ( !mActiveLayer->isEditable() )
@@ -1713,7 +1760,7 @@ void ThreeDViewTool::clearDisplayedMeshCache()
 // 根据原始要素更新其对应的 3D 模型
 void ThreeDViewTool::updateFeature3D( const QgsFeature &originFeat )
 {
-  if ( !mTempLayer || mPreviewFids.contains( originFeat.id() ) )
+  if ( !mTempLayer || ( mPreviewLayer == mActiveLayer && mPreviewFids.contains( originFeat.id() ) ) )
     return;
 
   if ( mDisplayedMeshLayer != mTempLayer )
@@ -1731,9 +1778,7 @@ void ThreeDViewTool::updateFeature3D( const QgsFeature &originFeat )
                                                this, &ThreeDViewTool::clearDisplayedMeshCache ) );
   }
 
-  double h = originFeat.attribute( mSelectedHeightField ).toDouble();
-  if ( h <= 0 )
-    h = 5.0;
+  const double h = RoofModelSettings::sourceBuildingHeight( originFeat, mSelectedHeightField, 10.0 );
 
   const MeshData mesh = buildMeshForFeature( originFeat, h );
   if ( mesh.isEmpty() )
@@ -1888,7 +1933,7 @@ void ThreeDViewTool::onHeightPreviewFinished( QgsVectorLayer *layer, const QgsFe
 
 void ThreeDViewTool::onRoofPreviewChanged( QgsVectorLayer *layer, QgsFeatureId fid, const BuildingRoof::Mesh &mesh, bool dragging )
 {
-  if ( !layer || layer != mActiveLayer || !mTempLayer || fid == FID_NULL )
+  if ( !layer || fid == FID_NULL )
     return;
 
   if ( !renderPreview( layer, { fid }, { MeshData{ mesh.vertices, mesh.indices } }, fid ) && !dragging )
@@ -1897,11 +1942,14 @@ void ThreeDViewTool::onRoofPreviewChanged( QgsVectorLayer *layer, QgsFeatureId f
 
 void ThreeDViewTool::onRoofModelChanged( QgsVectorLayer *layer, QgsFeatureId fid )
 {
-  if ( !layer || layer != mActiveLayer || !mTempLayer || fid == FID_NULL )
+  if ( !layer || fid == FID_NULL )
     return;
 
-  if ( mRoofPreviewFid == fid )
+  if ( layer == mPreviewLayer && mRoofPreviewFid == fid )
     clearPreviewEntity();
+  if ( layer != mActiveLayer || !mTempLayer )
+    return;
+
   mPendingFeatureUpdates.remove( fid );
   if ( mFeatureUpdateTimer && mPendingFeatureUpdates.isEmpty() )
     mFeatureUpdateTimer->stop();
@@ -1921,7 +1969,7 @@ void ThreeDViewTool::onBuildingTriangleMeshModeChanged( QgsVectorLayer *layer, Q
   if ( mBuildingTriangleMeshMode )
   {
     hideActiveLayerForTriangleMesh();
-    if ( mRoofPreviewFid != fid )
+    if ( layer != mPreviewLayer || mRoofPreviewFid != fid )
     {
       updateWireframeLayer( layer, fid );
       updateRoofSegmentationLayer( layer, fid );
@@ -1949,11 +1997,9 @@ void ThreeDViewTool::refreshMemoryData()
 
   while ( it.nextFeature( f ) )
   {
-    if ( mPreviewFids.contains( f.id() ) )
+    if ( mPreviewLayer == mActiveLayer && mPreviewFids.contains( f.id() ) )
       continue;
-    double h = f.attribute( mSelectedHeightField ).toDouble();
-    if ( h <= 0 )
-      h = 10.0;
+    const double h = RoofModelSettings::sourceBuildingHeight( f, mSelectedHeightField, 10.0 );
 
     const MeshData mesh = buildMeshForFeature( f, h );
     QgsFeatureList triangles = buildBuildingFromMesh( mesh, QMatrix4x4() );
