@@ -937,7 +937,8 @@ namespace
     for ( int lower = 0; lower < regions.size(); ++lower )
     {
       const auto region = regions[lower].toMap();
-      if ( isFrustumPlane( region ) && !isAutomaticRegion( region ) && isWholeRegion( footprint, region ) )
+      if ( isFrustumPlane( region ) && !isAutomaticRegion( region )
+           && ( isWholeRegion( footprint, region ) || region.value( QStringLiteral( "whole_support" ) ).toBool() ) )
         return { upper, lower, footprint, top };
     }
     return { upper, -1, footprint, top };
@@ -962,6 +963,9 @@ namespace
       if ( lower == upper )
         continue;
       auto base = clipRegion( regions[lower].toMap() );
+      const auto support = storedGeometry( regions[lower].toMap(), QStringLiteral( "slope_support" ) );
+      if ( !base.isEmpty() && !support.isEmpty() )
+        base = support;
       const double area = base.area();
       if ( base.isEmpty() || area >= smallestArea || area - top.area() <= areaTolerance( base )
            || !base.boundingBox().contains( top.boundingBox() ) || !base.contains( top )
@@ -1835,6 +1839,8 @@ void RoofInteraction::setDetectedRegions( const QVector<RoofRegions::Region> &re
     if ( geometry.isEmpty() || !geometry.isGeosValid() || !std::isfinite( region.height ) )
       continue;
     QVariantMap entry = regionValue( geometry, region.height );
+    if ( region.wholeSupport && !region.entireFootprint )
+      entry.insert( QStringLiteral( "whole_support" ), true );
     const QString wkb = entry.value( QStringLiteral( "wkb" ) ).toString();
     const QString source = QStringLiteral( "auto:%1:%2" ).arg( wkb ).arg( occurrences[wkb]++ );
     entry.insert( QStringLiteral( "detected_source" ), source );
@@ -1956,6 +1962,65 @@ void RoofInteraction::addDetectedRegionsToSelection( RoofModelSettings::Selectio
       selection.regions.append( std::move( entry ) );
     }
   }
+}
+
+bool RoofInteraction::partitionSelection( const QgsGeometry &footprint, RoofModelSettings::Selection &selection )
+{
+  if ( selection.regions.isEmpty() )
+    return true;
+  const auto pair = findFrustumRegions( footprint, selection.regions, selection.type == RoofType::Frustum );
+  struct Outline
+  {
+    int index;
+    int priority;
+    QgsGeometry shape;
+  };
+  QVector<Outline> ordered;
+  for ( int i = 0; i < selection.regions.size(); ++i )
+  {
+    const auto entry = selection.regions[i].toMap();
+    const auto shape = regionGeometry( entry );
+    if ( shape.isEmpty() && isRemainder( entry ) )
+      continue;
+    const bool base = isWholeRegion( footprint, entry ) || entry.value( QStringLiteral( "whole_support" ) ).toBool();
+    const int priority = isRoofOpening( entry ) ? 0 : i == pair.upper ? 1 : isRemainder( entry ) ? 5
+                         : base ? 4 : isAutomaticRegion( entry ) ? 3 : 2;
+    ordered.append( { i, priority, shape } );
+  }
+  std::stable_sort( ordered.begin(), ordered.end(), []( const Outline &a, const Outline &b ) {
+    return a.priority == b.priority ? a.shape.area() < b.shape.area() : a.priority < b.priority;
+  } );
+  QVector<QgsGeometry> shapes;
+  for ( const auto &item : std::as_const( ordered ) )
+    shapes.append( item.shape );
+  if ( !RoofRegions::partition( footprint, shapes ) )
+    return false;
+
+  auto regions = selection.regions;
+  for ( int i = 0; i < ordered.size(); ++i )
+  {
+    const auto &item = ordered[i];
+    if ( shapes[i].isEmpty() )
+    {
+      regions[item.index] = QVariant();
+      continue;
+    }
+    if ( item.shape.isGeosEqual( shapes[i] ) )
+      continue;
+    auto entry = regions[item.index].toMap();
+    preserveRoofSupport( entry );
+    if ( isWholeRegion( footprint, entry ) )
+      entry.insert( QStringLiteral( "whole_support" ), true );
+    if ( item.index == pair.lower && !entry.contains( QStringLiteral( "slope_support" ) ) )
+      entry.insert( QStringLiteral( "slope_support" ), geometryValue( pair.outline ) );
+    entry.insert( QStringLiteral( "wkb" ), geometryValue( polygonalPart( shapes[i] ) ) );
+    regions[item.index] = entry;
+  }
+  regions.removeAll( QVariant() );
+  if ( regions.isEmpty() )
+    return false;
+  selection.regions = std::move( regions );
+  return true;
 }
 
 bool RoofInteraction::addDragToSelection( RoofModelSettings::Selection &selection )
@@ -3518,6 +3583,21 @@ void RoofInteraction::updateInteriorRegions()
                     return sameRegionGeometry( known, *available );
                   } ) )
             continue;
+          // Adjacent insets share one ring in the parent. Do not offer that
+          // ring as another editable roof when those insets already fill it.
+          QgsGeometry unclaimed = *available;
+          for ( const auto &known : std::as_const( knownRegions ) )
+          {
+            if ( unclaimed.isEmpty() )
+              break;
+            if ( !unclaimed.boundingBox().intersects( known.boundingBox() ) )
+              continue;
+            const auto rest = unclaimed.difference( known );
+            if ( !rest.isNull() )
+              unclaimed = rest;
+          }
+          if ( unclaimed.area() <= minimumArea )
+            continue;
           const QgsGeometry outline = polygonalPart( *available );
           QVariantMap inner = regionValue( outline, mBaseHeight );
           inner.insert( QStringLiteral( "detected_source" ), QStringLiteral( "auto:inner:%1" ).arg( inner.value( QStringLiteral( "wkb" ) ).toString() ) );
@@ -4112,6 +4192,8 @@ void RoofInteraction::setRidgeHeights( double eave, double lift )
 QVariantMap RoofInteraction::ridgeRegionValue( const QgsPolylineXY &ridge, const GableSideWidths &widths ) const
 {
   QVariantMap region = withRidge( mRegions[mRidgeRegion].toMap(), ridge, mUi.roofLiftHeightSpinBox->value() );
+  if ( region.value( QStringLiteral( "whole_support" ) ).toBool() )
+    region.insert( QStringLiteral( "ridge_support" ), geometryValue( mFootprint ) );
   region.insert( QStringLiteral( "height" ), mUi.eavesElevationSpinBox->value() );
   region.insert( QStringLiteral( "ridge_type" ), RoofModelSettings::typeId( mRidgeType ) );
   if ( mRidgeType == RoofType::Gabled )
@@ -4670,7 +4752,8 @@ BuildingRoof::MeshResult RoofInteraction::build( const QgsGeometry &geometry, co
     const QVariantMap region = selection.regions[index].toMap();
     if ( isRoofOpening( region ) )
       continue;
-    if ( connectedBySlope && isFrustumPlane( region ) && isWholeRegion( footprint, region ) )
+    if ( connectedBySlope && isFrustumPlane( region )
+         && ( isWholeRegion( footprint, region ) || region.value( QStringLiteral( "whole_support" ) ).toBool() ) )
       continue;
     QgsGeometry outline = regionGeometry( region );
     const double height = region.value( QStringLiteral( "height" ) ).toDouble();

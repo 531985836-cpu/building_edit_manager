@@ -849,11 +849,18 @@ void RoofEditTool::previewRoofSelection()
   }
   if ( selection.hasRoof() )
   {
-    auto result = RoofModelPipeline::build( mCurrentBuilding.geometry(), selection );
+    BuildingRoof::MeshResult result;
+    if ( RoofInteraction::partitionSelection( mCurrentBuilding.geometry(), selection ) )
+      result = RoofModelPipeline::build( mCurrentBuilding.geometry(), selection );
+    else
+      result.error = tr( "绘制区域边界无效，无法消除重叠。" );
     if ( !result.success && !editedSelection.regions.isEmpty() && selection.regions != editedSelection.regions )
     {
-      result = RoofModelPipeline::build( mCurrentBuilding.geometry(), editedSelection );
-      selection = std::move( editedSelection );
+      if ( RoofInteraction::partitionSelection( mCurrentBuilding.geometry(), editedSelection ) )
+      {
+        result = RoofModelPipeline::build( mCurrentBuilding.geometry(), editedSelection );
+        selection = std::move( editedSelection );
+      }
     }
     if ( result.success )
     {
@@ -973,6 +980,11 @@ void RoofEditTool::saveRoofModel()
     return;
   if ( !removedRoof )
   {
+    if ( !RoofInteraction::partitionSelection( mCurrentBuilding.geometry(), selection ) )
+    {
+      QMessageBox::warning( mWidget, tr( "错误" ), tr( "无法得到无重叠的绘制区域，请检查区域边界。此次未保存。" ) );
+      return;
+    }
     const BuildingRoof::MeshResult result = RoofModelPipeline::build( mCurrentBuilding.geometry(), selection );
     if ( !result.success )
     {

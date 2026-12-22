@@ -33,6 +33,7 @@ class RoofInteraction
     void clearRegions();
     void addToSelection( RoofModelSettings::Selection &selection ) const;
     void addDetectedRegionsToSelection( RoofModelSettings::Selection &selection ) const;
+    static bool partitionSelection( const QgsGeometry &footprint, RoofModelSettings::Selection &selection );
     bool addDragToSelection( RoofModelSettings::Selection &selection );
     bool hasRegions() const { return !mRegions.isEmpty(); }
     bool hasDetectedRegions() const { return !mDetectedRegions.isEmpty(); }

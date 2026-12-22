@@ -11,6 +11,7 @@ namespace RoofRegions
     QgsGeometry geometry;
     double height = 0.0;
     bool entireFootprint = false;
+    bool wholeSupport = false;
   };
 
   struct DiagnosticPoints
@@ -46,6 +47,9 @@ namespace RoofRegions
     QVector<QgsGeometry> containedGroups;
     QVector<QgsGeometry> drawingRegions;
   };
+
+  // Earlier outlines own shared area. Retain empty slots for covered outlines.
+  bool partition( const QgsGeometry &footprint, QVector<QgsGeometry> &outlines );
 
   // Footprint and sample coordinates use a common local metric CRS.
   QVector<Region> detect( const QgsGeometry &footprint, const QVector<BuildingRoof::RoofSample> &samples,

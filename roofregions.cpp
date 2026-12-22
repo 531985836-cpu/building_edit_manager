@@ -1,8 +1,11 @@
 #include "roofregions.h"
 
 #include <qgsgeos.h>
+#include <qgslinestring.h>
+#include <qgspolygon.h>
 #include <QHash>
 #include <QSet>
+#include <QTransform>
 
 #include <algorithm>
 #include <array>
@@ -52,6 +55,44 @@ namespace
     double cellSize;
     QVector<BuildingRoof::RoofSample> samples;
   };
+
+  // Equivalent rings can arrive with a different start or winding from the
+  // layer provider. Give every overlay the same vertex order, including the
+  // intermediate clipping operations that precede shared seam fitting.
+  QgsGeometry orderedDetectionFootprint( const QgsGeometry &source )
+  {
+    auto footprint = source.forcePolygonClockwise();
+    const auto rotateRing = []( QgsCurve *curve ) {
+      auto *ring = qgsgeometry_cast<QgsLineString *>( curve );
+      if ( !ring || ring->numPoints() < 4 || !ring->isClosed() )
+        return;
+      // Northernmost vertex, breaking ties to the east.
+      int first = 0;
+      for ( int i = 1; i < ring->numPoints() - 1; ++i )
+        if ( ring->yAt( i ) > ring->yAt( first )
+             || ( ring->yAt( i ) == ring->yAt( first ) && ring->xAt( i ) > ring->xAt( first ) ) )
+          first = i;
+      // scroll() retains the cached signed area computed in the previous
+      // summation order. Rebuild the sequence so the sampling grid also
+      // uses the canonical area, preserving every coordinate including Z/M.
+      QgsPointSequence points;
+      ring->points( points );
+      std::rotate( points.begin(), points.begin() + first, points.end() - 1 );
+      points.last() = points.first();
+      ring->setPoints( points );
+    };
+    auto parts = footprint.parts();
+    while ( parts.hasNext() )
+    {
+      if ( auto *polygon = qgsgeometry_cast<QgsPolygon *>( parts.next() ) )
+      {
+        rotateRing( polygon->exteriorRing() );
+        for ( int i = 0; i < polygon->numInteriorRings(); ++i )
+          rotateRing( polygon->interiorRing( i ) );
+      }
+    }
+    return footprint;
+  }
 
   RoofCloud filterFacades( const QgsGeometry &footprint, const QVector<BuildingRoof::RoofSample> &samples,
                           const std::function<bool()> &canceled, RoofRegions::Diagnostics *diagnostics )
@@ -254,14 +295,14 @@ namespace
     return geometry.type() == Qgis::GeometryType::Polygon ? geometry.asGeometryCollection() : QVector<QgsGeometry>{};
   }
 
-  bool hasUsableSize( const QgsGeometry &geometry, double cellSize )
+  bool hasUsableSize( const QgsGeometry &geometry, double cellSize, double minimumBoxFill = 0.33 )
   {
     const double area = geometry.area();
     if ( area < std::max( 0.55, 8.0 * cellSize * cellSize ) || !geometry.isGeosValid() )
       return false;
     double boxArea = 0.0, angle = 0.0, width = 0.0, height = 0.0;
     geometry.orientedMinimumBoundingBox( boxArea, angle, width, height );
-    return std::min( width, height ) >= std::max( 0.42, 1.75 * cellSize ) && area >= 0.33 * boxArea;
+    return std::min( width, height ) >= std::max( 0.42, 1.75 * cellSize ) && area >= minimumBoxFill * boxArea;
   }
 
   struct Surface
@@ -769,7 +810,7 @@ namespace
     double outside;
   };
 
-  QgsPolylineXY withoutCollinearCorners( const QgsPolylineXY &ring )
+  QgsPolylineXY withoutCollinearCorners( const QgsPolylineXY &ring, double deviation = 0.0 )
   {
     if ( ring.size() <= 4 )
       return ring;
@@ -782,8 +823,9 @@ namespace
       const double dx = c.x() - a.x(), dy = c.y() - a.y();
       const double x = b.x() - a.x(), y = b.y() - a.y();
       const double dot = x * dx + y * dy;
+      const bool straight = deviation > 0.0 && dot - ( x * x + y * y ) >= 0.984807753 * a.distance( b ) * b.distance( c ); // 10 degrees
       if ( dx * dx + dy * dy > tolerance * tolerance && dot >= 0.0 && dot <= dx * dx + dy * dy
-           && std::abs( dx * y - dy * x ) <= tolerance * std::hypot( dx, dy ) )
+           && std::abs( dx * y - dy * x ) <= ( straight ? deviation : tolerance ) * std::hypot( dx, dy ) )
         continue;
       corners.append( b );
     }
@@ -832,7 +874,7 @@ namespace
   QgsPointXY closestAxis( const QVector<QgsPointXY> &directions, double x, double y )
   {
     const double length = std::hypot( x, y );
-    double best = 0.958 * length;
+    double best = 0.9961946981 * length; // Guide only within 5 degrees. Otherwise fit the measured line.
     QgsPointXY axis;
     for ( const QgsPointXY &direction : directions )
     {
@@ -866,6 +908,9 @@ namespace
     const double span = linePosition( baseline, last );
     if ( span <= 0.0 )
       return std::nullopt;
+    // A long chord must also follow the intermediate samples. Matching the
+    // bearing of its endpoints alone can erase a genuine change of direction.
+    deviation = std::min( deviation, 0.10 + 0.05 * span );
 
     QVector<QPair<double, double>> offsets;
     double weight = 0.0, backward = 0.0, minimum = 0.0, maximum = 0.0;
@@ -956,6 +1001,22 @@ namespace
       lines.append( guided ? *guided : fitEdge( original, from, to, original[from], original[to] ) );
     }
 
+    // Replace a short chamfer by the intersection of the adjacent sides.
+    const double bevel = std::clamp( deviation, 0.30, 0.60 );
+    for ( int i = lines.size() - 1; i >= 0 && lines.size() > 4; --i )
+    {
+      const int next = ( i + 1 ) % lines.size();
+      const auto &a = lines[( i + lines.size() - 1 ) % lines.size()], &b = lines[next];
+      QgsPointXY join;
+      if ( original[corners[i]].distance( original[corners[next]] ) <= bevel
+           && std::abs( a.x * b.x + a.y * b.y ) <= 0.174 * std::hypot( a.x, a.y ) * std::hypot( b.x, b.y )
+           && intersectLines( a, b, join ) && join.distance( original[corners[i]] ) <= bevel
+           && join.distance( original[corners[next]] ) <= bevel )
+      {
+        lines.removeAt( i );
+        corners.removeAt( i );
+      }
+    }
     QgsPolylineXY fitted;
     for ( int i = 0; i < corners.size(); ++i )
     {
@@ -969,7 +1030,7 @@ namespace
         fitted.append( existing );
     }
     fitted.append( fitted.first() );
-    return withoutCollinearCorners( fitted );
+    return withoutCollinearCorners( fitted, std::clamp( deviation, 0.30, 0.50 ) );
   }
 
   QgsGeometry regularized( const QgsGeometry &shape, double cellSize, const QVector<QgsPointXY> &directions = {} )
@@ -985,10 +1046,10 @@ namespace
     const double area = cleaned.area();
     const auto isFaithful = [&]( const QgsGeometry &candidate ) {
       return !candidate.isEmpty() && candidate.asPolygon().size() == original.size() && candidate.isGeosValid()
-             && candidate.intersection( cleaned ).area() >= 0.85 * std::max( area, candidate.area() );
+             && candidate.intersection( cleaned ).area() >= 0.80 * std::max( area, candidate.area() );
     };
     QgsGeometry simplified = cleaned;
-    for ( double fraction : { 0.85, 0.63, 0.45, 0.30 } )
+    for ( double fraction : { 1.0, 0.85, 0.63, 0.45, 0.30 } )
     {
       const QgsGeometry candidate = cleaned.simplify( fraction * tolerance );
       if ( isFaithful( candidate ) )
@@ -1019,7 +1080,7 @@ namespace
     const QgsPolygonXY original = excluded.asPolygon();
     if ( original.isEmpty() || original.first().size() <= 5 )
       return {};
-    const double tolerance = std::clamp( 1.65 * cellSize, 0.25, 0.76 );
+    const double tolerance = std::clamp( 2.2 * cellSize, 0.30, 0.90 );
     const double area = excluded.area();
     QVector<QPair<int, QgsGeometry>> accepted;
     const auto check = [&]( QgsGeometry fit ) {
@@ -1128,7 +1189,7 @@ namespace
     double area = 0.0, angle = 0.0, width = 0.0, height = 0.0;
     shape.orientedMinimumBoundingBox( area, angle, width, height );
     const auto edges = ringEdges( polygon.first() );
-    const double tolerance = std::min( std::clamp( 3.15 * cellSize, 0.30, 1.05 ), 0.32 * std::min( width, height ) );
+    const double tolerance = std::min( std::clamp( 4.0 * cellSize, 0.35, 1.20 ), 0.32 * std::min( width, height ) );
     return { shape, polygon, edges, QVector<std::optional<FittedLine>>( edges.size() ), tolerance };
   }
 
@@ -1144,7 +1205,7 @@ namespace
       fitted = fitted.difference( lowerAreas );
     const QVector<QgsGeometry> parts = polygons( fitted );
     if ( parts.size() != 1 || !parts.first().isGeosValid()
-         || parts.first().intersection( outline.shape ).area() < 0.84 * std::max( parts.first().area(), outline.shape.area() ) )
+         || parts.first().intersection( outline.shape ).area() < 0.80 * std::max( parts.first().area(), outline.shape.area() ) )
       return {};
     return parts.first();
   }
@@ -1176,7 +1237,7 @@ namespace
       for ( int j = 0; j < buildingEdges.size(); ++j )
       {
         const BoundaryEdge &edge = buildingEdges[j];
-        if ( std::abs( side.line.x * edge.line.x + side.line.y * edge.line.y ) < 0.945 )
+        if ( std::abs( side.line.x * edge.line.x + side.line.y * edge.line.y ) < 0.990 )
           continue;
         const double distance = buildingEdgeScore( side, edge, nearest );
         if ( distance >= 0.0 )
@@ -1260,6 +1321,7 @@ namespace
     bool hasPlane;
     int groupId;
     QSet<int> connectedGroups;
+    bool hasLongEdge = false;
   };
 
   struct SurfaceGroup
@@ -2804,11 +2866,121 @@ namespace
     return samples >= 5 && std::max( above, below ) >= 0.75 * samples;
   }
 
+  // Vote on the whole connected building, before snapping any edges. A noisy
+  // patch or an enclosed platform need not independently explain its perimeter.
+  struct BoundarySupport
+  {
+    QVector<QgsGeometry> measured;
+    double observedArea = 0.0;
+    double straightArea = 0.0;
+    double perimeter = 0.0;
+    double longRuns = 0.0;
+    double directionX = 0.0;
+    double directionY = 0.0;
+
+    bool add( QgsGeometry part, double cellSize )
+    {
+      measured.append( part );
+      const double area = part.area();
+      observedArea += area;
+      const double previous = longRuns;
+      // A fixed start vertex makes simplification independent of ring order.
+      part.normalize();
+      const auto bounds = part.boundingBox();
+      const double span = std::hypot( bounds.width(), bounds.height() );
+      const double tolerance = std::clamp( 2.5 * cellSize, 0.026 * span, 0.034 * span );
+      const auto coarse = part.removeInteriorRings().simplify( tolerance );
+      const auto edges = ringEdges( withoutCollinearCorners( coarse.asPolygon().value( 0 ) ) );
+      const int n = edges.size();
+      for ( int i = 0; i < n; ++i )
+      {
+        const auto &edge = edges[i];
+        perimeter += edge.length;
+        // A run which immediately doubles back is a spike, not a straight seam.
+        const auto reverses = [&]( const BoundaryEdge &other ) {
+          return edge.line.x * other.line.x + edge.line.y * other.line.y < -0.85;
+        };
+        if ( reverses( edges[( i + n - 1 ) % n] ) || reverses( edges[( i + 1 ) % n] ) )
+          continue;
+        if ( edge.length >= 0.33 * span )
+          longRuns += edge.length;
+        if ( edge.length < 0.18 * span )
+          continue;
+        // Parallel and perpendicular runs reinforce a common direction.
+        // This is evidence only: no angles are imposed on the output.
+        const double angle = 4.0 * std::atan2( edge.line.y, edge.line.x );
+        directionX += edge.length * std::cos( angle );
+        directionY += edge.length * std::sin( angle );
+      }
+      if ( longRuns == previous )
+        return false;
+      straightArea += area;
+      return true;
+    }
+
+    bool reliable( double footprintArea ) const
+    {
+      if ( perimeter <= 0.0 )
+        return false;
+      const double straight = longRuns / perimeter;
+      const double aligned = std::hypot( directionX, directionY ) / perimeter;
+      if ( straight >= 0.50 || ( straight >= 0.14 && aligned >= 0.32 ) )
+        return true;
+
+      // A well surveyed roof can have noisy edges. Balance the two line
+      // measures with actual coverage, counting overlapping patches just once.
+      // Coverage alone cannot admit a curved roof.
+      if ( footprintArea <= 0.0 || measured.size() < 2 )
+        return false;
+      const double lines = std::min( 1.0, straight / 0.25 ) + std::min( 1.0, aligned / 0.60 );
+      if ( lines + std::min( 1.0, observedArea / footprintArea ) < 2.0 )
+        return false;
+      const double covered = QgsGeometry::unaryUnion( measured ).area();
+      return lines + std::min( 1.0, covered / footprintArea ) >= 2.0;
+    }
+  };
+
+  // Ground returns just inside a wall can form a small, very flat patch.
+  // Only discard it if another measured roof overlaps it and has higher
+  // returns at the same location. A lower adjoining roof is still valid.
+  bool belowRoofAtWall( const QgsGeometry &part, double height, const QgsGeometry &component, double cellSize,
+                        const SurfaceGroup &group, const QVector<SurfaceGroup> &groups, const QVector<Surface> &surfaces )
+  {
+    const double area = part.area();
+    if ( area > 0.10 * component.area() )
+      return false;
+    const auto wall = QgsGeometry::fromPolylineXY( component.asPolygon().value( 0 ) );
+    const double reach = std::max( 0.50, 3.0 * cellSize );
+    if ( wall.distance( part ) > cellSize || part.intersection( wall.buffer( reach, 3 ) ).area() < 0.70 * area )
+      return false;
+    QgsGeos domain( part.constGet() );
+    domain.prepareGeometry();
+    for ( const auto &other : groups )
+    {
+      if ( other.id == group.id || other.shape.area() < 2.0 * area
+           || !other.shape.boundingBox().intersects( part.boundingBox() )
+           || other.shape.intersection( part ).area() < 0.70 * area )
+        continue;
+      int total = 0, above = 0;
+      for ( int member : other.members )
+        for ( const auto &point : surfaces[member].points )
+          if ( domain.intersects( &point ) )
+          {
+            ++total;
+            above += point.z() > height + std::max( 2.0, 6.0 * cellSize );
+          }
+      if ( total >= 7 && above >= 0.75 * total )
+        return true;
+    }
+    return false;
+  }
+
   QVector<RegionCandidate> groupCandidates( QVector<SurfaceGroup> &groups, const QVector<Surface> &surfaces, const QgsGeometry &footprint,
                                             const QVector<QgsGeometry> &components, double cellSize,
-                                            const std::function<bool()> &canceled )
+                                            QSet<int> &insets, const std::function<bool()> &canceled )
   {
     QVector<RegionCandidate> candidates;
+    QVector<BoundarySupport> support( components.size() );
     for ( auto &group : groups )
     {
       if ( canceled() )
@@ -2847,8 +3019,13 @@ namespace
         const double minimumArea = group.contained || !group.frustumOutline.isEmpty() ? 0.55 : std::max( { 1.15, 0.018 * component.area(), 12.0 * cellSize * cellSize } );
         for ( auto part : polygons( group.shape.intersection( component ) ) )
         {
-          if ( part.area() < minimumArea || !hasUsableSize( part, cellSize ) )
+          // A drawing region can wrap around another roof and occupy little of its bounding box.
+          if ( part.area() < minimumArea || !hasUsableSize( part, cellSize, 0.0 ) )
             continue;
+          if ( flat && group.contained && group.frustumOutline.isEmpty()
+               && belowRoofAtWall( part, base, component, cellSize, group, groups, surfaces ) )
+            continue;
+          const bool hasLongEdge = support[i].add( part, cellSize );
           RegionPriority priority = RegionPriority::Ordinary;
           if ( group.frustumOutline.isEmpty() && !group.contained && part.area() >= 0.78 * component.area() && coversEaves( component, part, 1.65 * cellSize ) )
           {
@@ -2856,10 +3033,25 @@ namespace
             priority = RegionPriority::Footprint;
           }
           const bool entire = priority == RegionPriority::Footprint && part.isGeosEqual( footprint );
-          candidates.append( { { std::move( part ), base, entire }, plane, i, priority, {}, flat, group.id, group.neighbors } );
+          candidates.append( { { std::move( part ), base, entire }, plane, i, priority, {}, flat, group.id, group.neighbors, hasLongEdge } );
         }
       }
     }
+    // Only treat sparse observations as isolated insets. Decide this from
+    // the original areas, never from what survived a shape filter.
+    QSet<int> reliable;
+    for ( int i = 0; i < components.size(); ++i )
+    {
+      const double area = components[i].area();
+      const auto &s = support[i];
+      if ( s.reliable( area ) )
+        reliable.insert( i );
+      if ( s.observedArea < 0.60 * area && s.straightArea < 0.50 * area && s.straightArea < s.observedArea )
+        insets.insert( i );
+    }
+    candidates.erase( std::remove_if( candidates.begin(), candidates.end(), [&]( const RegionCandidate &candidate ) {
+      return !reliable.contains( candidate.component ) || ( insets.contains( candidate.component ) && !candidate.hasLongEdge );
+    } ), candidates.end() );
     return candidates;
   }
 
@@ -2981,7 +3173,7 @@ namespace
         candidate = candidate.difference( cutouts );
       const auto parts = polygons( candidate );
       if ( parts.size() != 1 || !parts.first().isGeosValid()
-           || parts.first().intersection( original ).area() < 0.84 * std::max( original.area(), parts.first().area() ) )
+           || parts.first().intersection( original ).area() < 0.80 * std::max( original.area(), parts.first().area() ) )
         return QgsGeometry();
       return parts.first();
     };
@@ -3305,8 +3497,8 @@ namespace
     }
 
     QVector<SharedOutlineEdge> matches;
-    const double maximumGap = std::clamp( 2.65 * cellSize, 0.25, 0.82 );
-    const double connectedGap = std::clamp( 3.35 * cellSize, 0.32, 1.05 );
+    const double maximumGap = std::clamp( 4.25 * cellSize, 0.30, 1.20 );
+    const double connectedGap = std::clamp( 4.5 * cellSize, 0.42, 1.50 );
     for ( int a = 0; a < regions.size(); ++a )
       for ( int b = 0; b < a; ++b )
       {
@@ -3318,8 +3510,8 @@ namespace
         const auto &first = outlines[a], &second = outlines[b];
         const bool connected = regions[a].connectedGroups.contains( regions[b].groupId )
                                || regions[b].connectedGroups.contains( regions[a].groupId );
-        const double tolerance = connected ? std::min( { connectedGap, 1.2 * first.eavesTolerance, 1.2 * second.eavesTolerance } )
-                                           : std::min( { maximumGap, first.eavesTolerance, second.eavesTolerance } );
+        const double tolerance = connected ? std::min( { connectedGap, 1.25 * first.eavesTolerance, 1.25 * second.eavesTolerance } )
+                                           : std::min( { maximumGap, 1.1 * first.eavesTolerance, 1.1 * second.eavesTolerance } );
         if ( !first.shape.boundingBox().buffered( tolerance ).intersects( second.shape.boundingBox() ) )
           continue;
         const double minimumLength = std::max( 0.35, 1.75 * cellSize );
@@ -3329,7 +3521,7 @@ namespace
             const auto &x = first.edges[i], &y = second.edges[j];
             const double dot = x.line.x * y.line.x + x.line.y * y.line.y;
             // Only opposite-facing exterior edges define a shared boundary between the regions.
-            if ( dot * x.outside * y.outside > ( connected ? -0.940 : -0.960 ) || std::min( x.length, y.length ) < minimumLength )
+            if ( dot * x.outside * y.outside > ( connected ? -0.985 : -0.990 ) || std::min( x.length, y.length ) < minimumLength )
               continue;
             const double start = linePosition( x.line, y.line.center );
             const double end = linePosition( x.line, pointOnLine( y.line, y.length ) );
@@ -3389,6 +3581,10 @@ namespace
 
     for ( int i = 0; i < regions.size(); ++i )
       regions[i].region.geometry = outlines[i].shape;
+
+    regions.erase( std::remove_if( regions.begin(), regions.end(), []( const RegionCandidate &candidate ) {
+      return candidate.region.geometry.isEmpty() || !candidate.region.geometry.isGeosValid();
+    } ), regions.end() );
   }
 
   void matchEnclosedSeams( QVector<RegionCandidate> &regions, const QVector<QgsGeometry> &components, double cellSize,
@@ -3425,12 +3621,12 @@ namespace
             continue;
           const bool connected = outer.connectedGroups.contains( inner.groupId ) || inner.connectedGroups.contains( outer.groupId );
           const double overlap = hole.intersection( innerOutline ).area() / std::max( hole.area(), innerOutline.area() );
-          if ( overlap < ( connected ? 0.55 : 0.80 ) )
+          if ( overlap < ( connected ? 0.45 : 0.70 ) )
             continue;
           // If group links were lost during fitting, require a close geometric
           // match to the existing hole before changing the shared ring.
           const double displacement = hole.hausdorffDistance( innerOutline );
-          if ( displacement < 0.0 || displacement > ( connected ? 1.65 : 1.25 ) * reach )
+          if ( displacement < 0.0 || displacement > ( connected ? 2.10 : 1.55 ) * reach )
             continue;
           const auto score = std::make_tuple( connected, overlap, -displacement );
           if ( bestInner >= 0 && score <= bestScore )
@@ -3704,7 +3900,7 @@ namespace
 
   void decomposeOverlappingRegions( QVector<RegionCandidate> &regions, const QVector<SurfaceGroup> &groups,
                                     const QVector<Surface> &surfaces, const QgsGeometry &footprint, const QVector<QgsGeometry> &components,
-                                    double cellSize, const std::function<bool()> &canceled )
+                                    const QSet<int> &insets, double cellSize, const std::function<bool()> &canceled )
   {
     const double tolerance = std::max( 0.14, 0.68 * cellSize );
     int nextId = surfaces.size();
@@ -3713,6 +3909,8 @@ namespace
 
     for ( int component = 0; component < components.size(); ++component )
     {
+      if ( insets.contains( component ) || std::none_of( regions.cbegin(), regions.cend(), [component]( const auto &r ) { return r.component == component; } ) )
+        continue;
       QVector<const Surface *> faces;
       QVector<RegionObservation> observations;
       QSet<int> used, available;
@@ -3798,24 +3996,1233 @@ namespace
     }
   }
 
-  QVector<RoofRegions::Region> drawingRegions( const QgsGeometry &footprint, const RoofCloud &cloud,
-                                              BuildingRoof::RoofPlaneSegmentation segmentation,
-                                              const std::function<bool()> &canceled, RoofRegions::Diagnostics *diagnostics )
+  // Clipping can insert straight-line nodes or a narrow tooth on a shared edge.
+  // Drop a tooth only when both rings can replace it by the very same segment.
+  void tidyClippedOutlines( QVector<QgsGeometry> &outlines, double cellSize, bool refit = false )
   {
-    const auto surfaces = roofSurfaces( cloud, footprint, std::move( segmentation ), canceled, diagnostics ? &diagnostics->ransac : nullptr );
-    if ( canceled() )
+    struct Vertex
+    {
+      QgsPointXY a, b;
+      int owner = -1;
+      int uses = 0;
+      bool shared = false;
+    };
+    QHash<QgsPointXY, Vertex> nodes;
+    QSet<QgsPointXY> tips;
+    QVector<QgsMultiPolygonXY> faces;
+    for ( int i = 0; i < outlines.size(); ++i )
+    {
+      const auto &g = outlines[i];
+      faces.append( g.isEmpty() ? QgsMultiPolygonXY() : g.isMultipart() ? g.asMultiPolygon() : QgsMultiPolygonXY{ g.asPolygon() } );
+      for ( const auto &face : faces.constLast() )
+        for ( const auto &ring : face )
+        {
+          const int n = ring.size() - 1;
+          for ( int j = 0; j < n; ++j )
+          {
+            const auto &p = ring[j], &a = ring[( j + n - 1 ) % n], &b = ring[j + 1];
+            auto &node = nodes[p];
+            if ( node.uses++ == 0 )
+            {
+              node.a = a;
+              node.b = b;
+              node.owner = i;
+            }
+            else
+              node.shared = node.owner != i && ( ( a == node.a && b == node.b ) || ( a == node.b && b == node.a ) );
+          }
+        }
+    }
+    const double width = std::clamp( cellSize, 0.08, 0.30 );
+    for ( auto it = nodes.cbegin(); it != nodes.cend(); ++it )
+    {
+      const auto &v = it.value();
+      if ( v.uses != 2 || !v.shared )
+        continue;
+      const auto &p = it.key();
+      const double ax = v.a.x() - p.x(), ay = v.a.y() - p.y();
+      const double bx = v.b.x() - p.x(), by = v.b.y() - p.y();
+      const double a = std::hypot( ax, ay ), b = std::hypot( bx, by );
+      const double dot = ax * bx + ay * by;
+      // A seam can double back along a much longer edge. Measure the
+      // transverse width of the spike even when its endpoints are far apart.
+      if ( ( dot > 0.94 * a * b && v.a.distance( v.b ) <= width )
+           || ( dot > ( refit ? 0.97 : 0.99 ) * a * b && std::abs( ax * by - ay * bx ) <= ( refit ? 3.0 : 2.0 ) * width * std::max( a, b ) ) )
+        tips.insert( p );
+    }
+    // Keep a shared point if it is a corner of any face, including a T junction.
+    QSet<QgsPointXY> corners;
+    for ( const auto &polygons : std::as_const( faces ) )
+      for ( const auto &polygon : polygons )
+        for ( auto ring : polygon )
+        {
+          if ( !tips.isEmpty() )
+          {
+            ring.removeLast();
+            ring.erase( std::remove_if( ring.begin(), ring.end(), [&]( const auto &p ) { return tips.contains( p ); } ), ring.end() );
+            if ( ring.size() < 3 )
+              return;
+            ring.append( ring.first() );
+          }
+          for ( const auto &p : withoutCollinearCorners( ring ) )
+            corners.insert( p );
+        }
+    auto updated = outlines;
+    QVector<QgsGeometry> before, after;
+    double sum = 0.0;
+    for ( int i = 0; i < faces.size(); ++i )
+    {
+      bool changed = false;
+      for ( auto &polygon : faces[i] )
+        for ( auto &ring : polygon )
+        {
+          QgsPolylineXY kept;
+          for ( int j = 0; j + 1 < ring.size(); ++j )
+            if ( corners.contains( ring[j] ) )
+              kept.append( ring[j] );
+          if ( kept.size() + 1 == ring.size() )
+            continue;
+          if ( kept.size() < 3 )
+            return;
+          kept.append( kept.first() );
+          ring.swap( kept );
+          changed = true;
+        }
+      if ( !changed )
+        continue;
+      auto shape = outlines[i].isMultipart() ? QgsGeometry::fromMultiPolygonXY( faces[i] ) : QgsGeometry::fromPolygonXY( faces[i].first() );
+      if ( !shape.isGeosValid() || std::abs( shape.area() - outlines[i].area() ) > 0.02 * outlines[i].area() )
+        return;
+      before.append( outlines[i] );
+      after.append( shape );
+      sum += shape.area();
+      updated[i] = std::move( shape );
+    }
+    if ( after.isEmpty() )
+      return;
+    const auto merged = QgsGeometry::unaryUnion( after );
+    if ( merged.isEmpty() || std::abs( sum - merged.area() ) > sum * 1e-8 )
+      return;
+    const auto difference = merged.symDifference( QgsGeometry::unaryUnion( before ) );
+    if ( difference.isNull() || difference.area() > sum * 1e-8 )
+      return;
+    outlines.swap( updated );
+  }
+
+  bool completePartition( const QgsGeometry &footprint, const QVector<QgsGeometry> &outlines )
+  {
+    const double area = footprint.area();
+    const double roundoff = 1e-10 * area;
+    double sum = 0.0;
+    for ( const auto &shape : outlines )
+    {
+      if ( shape.isEmpty() || shape.type() != Qgis::GeometryType::Polygon || !shape.isGeosValid() )
+        return false;
+      sum += shape.area();
+    }
+    if ( std::abs( sum - area ) > roundoff )
+      return false;
+    const auto coverage = QgsGeometry::unaryUnion( outlines );
+    if ( coverage.isEmpty() || std::abs( sum - coverage.area() ) > roundoff )
+      return false;
+    const auto delta = coverage.symDifference( footprint );
+    return !delta.isNull() && delta.area() <= roundoff;
+  }
+
+  // Split the original walls at the actual seam endpoints. Clipped copies of
+  // the same wall can differ by a few ulps and polygonize into long slivers.
+  QgsGeometry drawingNetwork( const QgsGeometry &footprint, const QVector<QgsGeometry> &outlines,
+                              const std::function<bool()> &canceled )
+  {
+    constexpr double epsilon = 1e-7;
+    QVector<BoundaryEdge> walls;
+    QVector<QgsPointXY> ends;
+    for ( const auto &ring : footprint.asPolygon() )
+    {
+      walls += ringEdges( ring );
+      ends += ring.mid( 1 );
+    }
+    QVector<QgsPolylineXY> cuts( walls.size() );
+    QgsMultiPolylineXY segments;
+    for ( const auto &outline : outlines )
+      for ( const auto &part : polygons( outline ) )
+        for ( const auto &ring : part.asPolygon() )
+          for ( int i = 1; i < ring.size(); ++i )
+          {
+            if ( canceled() )
+              return {};
+            auto a = ring[i - 1], b = ring[i];
+            if ( a.distance( b ) <= epsilon )
+              continue;
+            bool onWall = false;
+            for ( int j = 0; j < walls.size(); ++j )
+            {
+              const auto &wall = walls[j];
+              const auto touches = [&]( QgsPointXY &p ) {
+                const double t = linePosition( wall.line, p );
+                if ( t < -epsilon || t > wall.length + epsilon || lineDistance( wall.line, p ) > epsilon )
+                  return false;
+                if ( t <= epsilon )
+                  p = wall.line.center;
+                else if ( t >= wall.length - epsilon )
+                  p = ends[j];
+                else
+                  cuts[j].append( p );
+                return true;
+              };
+              const bool first = touches( a ), second = touches( b );
+              onWall |= first && second;
+            }
+            if ( !onWall )
+              segments.append( QgsPolylineXY{ a, b } );
+          }
+    for ( int i = 0; i < walls.size(); ++i )
+    {
+      const auto &wall = walls[i];
+      auto &points = cuts[i];
+      std::sort( points.begin(), points.end(), [&]( const auto &a, const auto &b ) {
+        return linePosition( wall.line, a ) < linePosition( wall.line, b );
+      } );
+      points.erase( std::unique( points.begin(), points.end() ), points.end() );
+      points.prepend( wall.line.center );
+      points.append( ends[i] );
+      segments.append( points );
+    }
+    return QgsGeometry::fromMultiPolylineXY( segments ).node();
+  }
+
+  // Node all measured seams and walls together. Both sides of a seam then
+  // come from the same segments, including intersections at oblique angles.
+  bool fitSharedOutlines( const QgsGeometry &footprint, QVector<QgsGeometry> &outlines, double cellSize,
+                          bool partial, const std::function<bool()> &canceled )
+  {
+    const auto network = drawingNetwork( footprint, outlines, canceled );
+    if ( network.isEmpty() || canceled() )
+      return false;
+    const auto cells = QgsGeometry::polygonize( { network } ).asGeometryCollection();
+    QVector<QVector<QgsGeometry>> pieces( outlines.size() );
+    QVector<QgsGeometry> gaps;
+    for ( const auto &cell : cells )
+    {
+      if ( canceled() )
+        return false;
+      const auto sample = cell.pointOnSurface();
+      if ( sample.isEmpty() || !footprint.contains( sample ) )
+        continue; // Outside the building or in an original courtyard.
+
+      // Smaller (nested) regions have priority. Defer sub-sample slivers
+      // until their neighbours are known, to avoid disconnected specks.
+      int owner = -1;
+      if ( cell.area() >= cellSize * cellSize )
+      {
+        for ( int i = 0; i < outlines.size(); ++i )
+        {
+          if ( outlines[i].contains( sample ) )
+          {
+            owner = i;
+            break;
+          }
+        }
+      }
+      if ( owner < 0 )
+        gaps.append( cell );
+      else
+        pieces[owner].append( cell );
+    }
+
+    // Measure contact on the noded cells, not the original uncut lines:
+    // roundoff at an intersection can put a new endpoint just off the old line.
+    while ( !gaps.isEmpty() )
+    {
+      const int before = gaps.size();
+      for ( int g = gaps.size() - 1; g >= 0; --g )
+      {
+        if ( canceled() )
+          return false;
+        const auto &gap = gaps[g];
+        int owner = -1, adjacent = 0;
+        double longest = 0.0;
+        for ( int i = 0; i < pieces.size(); ++i )
+        {
+          double contact = 0.0;
+          for ( const auto &piece : std::as_const( pieces[i] ) )
+            if ( piece.boundingBox().intersects( gap.boundingBox() ) )
+              contact += gap.intersection( piece ).length();
+          if ( contact <= 0.0 )
+            continue;
+          ++adjacent;
+          if ( contact > longest )
+          {
+            longest = contact;
+            owner = i;
+          }
+        }
+        if ( owner < 0 || ( partial && gap.area() > cellSize * cellSize
+                            && ( adjacent < 2 || gap.area() > 3.0 * cellSize * longest ) ) )
+          continue;
+        pieces[owner].append( gaps.takeAt( g ) );
+      }
+      if ( gaps.size() == before )
+        break; // Leave unsupported parts of a partial roof unmodelled.
+    }
+
+    QVector<QgsGeometry> fitted;
+    QVector<int> owners;
+    // Dissolving adjacent cells in opposite directions can leave two copies
+    // of a junction a few ulps apart. Reuse one actual coordinate (wall
+    // vertices first), without rounding the roof onto a grid.
+    std::map<std::pair<qint64, qint64>, QgsPoint> junctions;
+    const auto sharedPoint = [&]( const QgsPoint &p ) {
+      const auto key = std::make_pair( std::llround( p.x() * 1e8 ), std::llround( p.y() * 1e8 ) );
+      return junctions.emplace( key, p ).first->second;
+    };
+    for ( auto it = footprint.vertices(); it.hasNext(); )
+      sharedPoint( it.next() );
+    for ( int i = 0; i < pieces.size(); ++i )
+    {
+      if ( canceled() )
+        return false;
+      if ( pieces[i].isEmpty() )
+        continue; // Completely covered by an earlier, smaller region.
+      auto shape = QgsGeometry::unaryUnion( pieces[i] );
+      shape.transformVertices( sharedPoint );
+      shape.removeDuplicateNodes( 1e-7 );
+      if ( shape.isEmpty() || !shape.isGeosValid() )
+        return false;
+      owners.append( i );
+      fitted.append( std::move( shape ) );
+    }
+    if ( fitted.isEmpty() )
+      return false;
+    const auto noded = fitted;
+    tidyClippedOutlines( fitted, cellSize );
+#if GEOS_VERSION_MAJOR > 3 || ( GEOS_VERSION_MAJOR == 3 && GEOS_VERSION_MINOR >= 12 )
+    // Simplify shared chains once, leaving all wall and courtyard edges fixed.
+    // Reject the simplification if it changes a face appreciably.
+    if ( fitted.size() > 1 && std::none_of( fitted.cbegin(), fitted.cend(), []( const auto &g ) { return g.isMultipart(); } ) )
+    {
+      const auto coverage = QgsGeometry::collectGeometry( fitted );
+      auto simpler = coverage.simplifyCoverageVW( std::min( 1.6 * cellSize, 0.65 ), true ).asGeometryCollection();
+      bool faithful = simpler.size() == fitted.size();
+      for ( int i = 0; faithful && i < fitted.size(); ++i )
+        faithful = !simpler[i].isEmpty() && simpler[i].isGeosValid()
+                   && simpler[i].intersection( fitted[i] ).area() >= 0.95 * std::max( simpler[i].area(), fitted[i].area() );
+      if ( faithful )
+        fitted.swap( simpler );
+    }
+#endif
+    if ( !partial && !completePartition( footprint, fitted ) )
+    {
+      // Keep the original subdivision if removing corners broke coverage.
+      if ( canceled() || !completePartition( footprint, noded ) )
+        return false;
+      fitted = noded;
+    }
+    outlines.fill( QgsGeometry() );
+    for ( int i = 0; i < fitted.size(); ++i )
+      outlines[owners[i]] = std::move( fitted[i] );
+    return true;
+  }
+
+  // Only revisit partitions with repeated short turns. Long articulated
+  // outlines and isolated short edges do not by themselves justify a refit.
+  bool noisyPartition( const QVector<QgsGeometry> &outlines, double cellSize )
+  {
+    int jagged = 0;
+    for ( const auto &outline : outlines )
+      for ( const auto &part : polygons( outline ) )
+        for ( const auto &ring : part.asPolygon() )
+        {
+          if ( ring.size() <= 10 )
+            continue;
+          int shortEdges = 0;
+          for ( int i = 1; i < ring.size(); ++i )
+            shortEdges += ring[i - 1].distance( ring[i] ) < 3.0 * cellSize;
+          if ( shortEdges > 0 )
+            ++jagged;
+          if ( shortEdges >= 8 || jagged >= 3 )
+            return true;
+        }
+    return false;
+  }
+
+  QVector<double> localHeights( const QgsGeometry &shape, const RoofCloud &cloud, const std::function<bool()> &canceled )
+  {
+    if ( shape.isEmpty() )
       return {};
-    auto groups = groupSurfacePlanes( surfaces, footprint, cloud, canceled, diagnostics );
-    if ( canceled() )
+    const auto bounds = shape.boundingBox();
+    QgsGeos domain( shape.constGet() );
+    domain.prepareGeometry();
+    QVector<double> heights;
+    for ( int i = 0; i < cloud.samples.size(); ++i )
+    {
+      if ( i % 4096 == 0 && canceled() )
+        return {};
+      const auto &p = cloud.samples[i].point;
+      if ( bounds.contains( p.x(), p.y() ) && domain.intersects( &p ) )
+        heights.append( p.z() );
+    }
+    std::sort( heights.begin(), heights.end() );
+    return heights;
+  }
+
+  // A tiny disconnected patch may inherit the base of a much larger
+  // sibling. Estimate it from local returns, independent of the parent.
+  void fitDetachedPatch( RegionCandidate &candidate, QVector<QgsGeometry> &zones, int index,
+                         const RoofCloud &cloud, const std::function<bool()> &canceled )
+  {
+    const auto &shape = zones[index];
+    const auto heights = localHeights( shape, cloud, canceled );
+    const int n = heights.size();
+    if ( n < 12 || heights[7 * n / 8] - heights[n / 8] > 2.5
+         || std::abs( heights[n / 2] - candidate.region.height ) < 2.0 )
+      return;
+    candidate.region.height = heights[n / 8];
+
+    // Reuse two measured sides of a right-angled recess. Replace the noisy
+    // return chain only if the other face owns that whole chain.
+    for ( int j = 0; j < zones.size(); ++j )
+    {
+      if ( j == index || zones[j].intersection( shape ).length() < 0.65 * shape.length() )
+        continue;
+      const auto merged = zones[j].combine( shape );
+      const auto ring = shape.asPolygon().value( 0 );
+      const int count = ring.size() - 1;
+      for ( int k = 0; k < count; ++k )
+      {
+        const auto &a = ring[( k + count - 1 ) % count], &b = ring[k], &c = ring[k + 1];
+        const double u = a.distance( b ), v = b.distance( c );
+        const double dot = ( a.x() - b.x() ) * ( c.x() - b.x() ) + ( a.y() - b.y() ) * ( c.y() - b.y() );
+        if ( std::min( u, v ) < 3.0 * cloud.cellSize || std::abs( dot ) > 0.10 * u * v )
+          continue;
+        const QgsPointXY corner( a.x() + ( c.x() - b.x() ), a.y() + ( c.y() - b.y() ) );
+        const auto panel = QgsGeometry::fromPolygonXY( { { a, b, c, corner, a } } );
+        if ( !merged.contains( panel ) || panel.intersection( shape ).area() < 0.50 * std::max( shape.area(), panel.area() ) )
+          continue;
+        auto rest = merged.difference( panel );
+        if ( rest.isEmpty() || !rest.isGeosValid() )
+          continue;
+        zones[index] = panel;
+        zones[j] = std::move( rest );
+        return;
+      }
+    }
+  }
+
+  // Merge detached slivers with a better supported neighbour. A tiny
+  // fragment at ground level can also have part of its perimeter on a wall.
+  void absorbFragments( QVector<QgsGeometry> &zones, const RoofCloud &cloud, const std::function<bool()> &canceled )
+  {
+    for ( int i = 0; i < zones.size(); ++i )
+    {
+      if ( !zones[i].isMultipart() )
+        continue;
+      auto pieces = polygons( zones[i] );
+      if ( pieces.size() < 2 )
+        continue;
+      std::sort( pieces.begin(), pieces.end(), []( const auto &a, const auto &b ) { return a.area() > b.area(); } );
+      auto samples = localHeights( pieces.first(), cloud, canceled );
+      if ( samples.size() < 12 )
+        continue;
+      const double parent = samples[samples.size() / 2];
+      for ( int k = pieces.size() - 1; k > 0 && !canceled(); --k )
+      {
+        const auto &piece = pieces[k];
+        if ( piece.area() > 0.03 * pieces.first().area() || piece.area() > 90 * cloud.cellSize * cloud.cellSize )
+          continue;
+        for ( int j = 0; j < zones.size(); ++j )
+        {
+          const bool tiny = piece.area() < 25 * cloud.cellSize * cloud.cellSize;
+          if ( j == i || zones[j].area() < 4.0 * piece.area()
+               || zones[j].intersection( piece ).length() < ( tiny ? 0.40 : 0.65 ) * piece.length() )
+            continue;
+          const auto local = localHeights( piece, cloud, canceled );
+          const auto adjacent = localHeights( piece.buffer( 4.0 * cloud.cellSize, 3 ).intersection( zones[j] ), cloud, canceled );
+          if ( local.size() < 5 || adjacent.size() < 7 )
+            continue;
+          const double z = local[local.size() / 2], near = adjacent[adjacent.size() / 2];
+          if ( !( tiny && z + 2.0 < std::min( near, parent ) ) && std::abs( z - near ) + 0.5 >= std::abs( z - parent ) )
+            continue;
+          const auto merged = zones[j].combine( piece );
+          if ( merged.isEmpty() || !merged.isGeosValid() )
+            continue;
+          zones[j] = merged;
+          pieces.removeAt( k );
+          break;
+        }
+      }
+      zones[i] = pieces.size() == 1 ? pieces.first() : QgsGeometry::collectGeometry( pieces );
+    }
+  }
+
+  // Shared nodes get a single position, including T junctions. Never move
+    // wall or courtyard nodes during projection, or rotate a distinctly oblique seam.
+  void straightenSeams( QVector<QgsGeometry> &zones, const QgsGeometry &mask, double cellSize )
+  {
+    const auto walls = ringEdges( withoutCollinearCorners( mask.asPolygon().first() ) );
+    if ( walls.isEmpty() )
+      return;
+    const auto axis = std::max_element( walls.cbegin(), walls.cend(), []( const auto &a, const auto &b ) {
+      return a.length < b.length;
+    } )->line;
+    QHash<QgsPointXY, int> ids;
+    QVector<QgsPointXY> points;
+    QVector<QPair<int, int>> segments;
+    const auto id = [&]( const QgsPointXY &p ) {
+      auto it = ids.constFind( p );
+      if ( it != ids.cend() )
+        return it.value();
+      ids.insert( p, points.size() );
+      points.append( p );
+      return int( points.size() - 1 );
+    };
+    for ( const auto &zone : std::as_const( zones ) )
+      for ( const auto &part : polygons( zone ) )
+        for ( const auto &ring : part.asPolygon() )
+          for ( int j = 1; j < ring.size(); ++j )
+            segments.append( { id( ring[j - 1] ), id( ring[j] ) } );
+
+    const int n = points.size();
+    QVector<bool> fixed( n );
+    const auto boundary = QgsGeometry::fromMultiPolylineXY( mask.asPolygon() );
+    for ( int i = 0; i < n; ++i )
+      fixed[i] = boundary.distance( QgsGeometry::fromPointXY( points[i] ) ) <= 1e-7;
+
+    const double reach = std::min( 0.90, 4.5 * cellSize );
+    auto targets = points;
+    for ( const auto &dir : { axis, FittedLine{ axis.center, -axis.y, axis.x } } )
+    {
+      QVector<int> parents( n );
+      std::iota( parents.begin(), parents.end(), 0 );
+      for ( const auto &edge : std::as_const( segments ) )
+      {
+        const int a = edge.first, b = edge.second;
+        const double length = points[a].distance( points[b] );
+        const double offset = std::abs( linePosition( dir, points[a] ) - linePosition( dir, points[b] ) );
+        if ( length <= 1.4 * reach || ( offset <= 0.22 * length && offset <= 1.5 * reach ) )
+          parents[rootOf( parents, a )] = rootOf( parents, b );
+      }
+      QVector<QVector<int>> chains( n );
+      for ( int i = 0; i < n; ++i )
+        chains[rootOf( parents, i )].append( i );
+      for ( const auto &chain : std::as_const( chains ) )
+      {
+        if ( chain.size() < 2 )
+          continue;
+        double sum = 0.0;
+        int anchors = 0;
+        for ( int i : chain )
+          if ( fixed[i] )
+          {
+            sum += linePosition( dir, points[i] );
+            ++anchors;
+          }
+        if ( anchors > 1 )
+          continue;
+        if ( !anchors )
+        {
+          for ( int i : chain )
+            sum += linePosition( dir, points[i] );
+          sum /= chain.size();
+        }
+        if ( std::any_of( chain.cbegin(), chain.cend(), [&]( int i ) { return std::abs( sum - linePosition( dir, points[i] ) ) > reach; } ) )
+          continue;
+        for ( int i : chain )
+        {
+          const double shift = sum - linePosition( dir, points[i] );
+          targets[i] = QgsPointXY( targets[i].x() + shift * dir.x, targets[i].y() + shift * dir.y );
+        }
+      }
+    }
+    // Two cuts meeting the same wall less than two samples apart can
+    // leave a thin wedge. Join both ends only if the cuts run together.
+    QVector<QHash<int, int>> folded( zones.size() );
+    for ( int i = 0; i < zones.size(); ++i )
+      for ( const auto &part : polygons( zones[i] ) )
+      {
+        const auto ring = part.asPolygon().first();
+        const int count = ring.size() - 1;
+        for ( int j = 0; j < count; ++j )
+        {
+          const int a = ids.value( ring[j] ), b = ids.value( ring[j + 1] );
+          if ( !fixed[a] || !fixed[b] || points[a].distance( points[b] ) > 2 * cellSize )
+            continue;
+          const int c = ids.value( ring[( j + count - 1 ) % count] ), d = ids.value( ring[( j + 2 ) % count] );
+          if ( fixed[c] || fixed[d] || targets[c].distance( targets[d] ) > 1.4 * reach
+               || std::min( points[a].distance( points[c] ), points[b].distance( points[d] ) ) < 3.0 * reach )
+            continue;
+          // Both cuts must be in the interior of one exterior wall.
+          if ( std::none_of( walls.cbegin(), walls.cend(), [&]( const auto &wall ) {
+                 const auto interior = [&]( const auto &p ) {
+                   const double t = linePosition( wall.line, p );
+                   return t > 1e-7 && t < wall.length - 1e-7 && lineDistance( wall.line, p ) <= 1e-7;
+                 };
+                 return interior( points[a] ) && interior( points[b] );
+               } ) )
+            continue;
+          targets[a] = targets[b] = QgsPointXY( ( points[a].x() + points[b].x() ) / 2, ( points[a].y() + points[b].y() ) / 2 );
+          targets[c] = targets[d] = QgsPointXY( ( targets[c].x() + targets[d].x() ) / 2, ( targets[c].y() + targets[d].y() ) / 2 );
+          folded[i].insert( a, c );
+          folded[i].insert( b, d );
+        }
+      }
+
+    // After projection a junction may lie on a returning edge. Collapse
+    // the zero-width spur in every incident ring, including the third face.
+    for ( const auto &zone : std::as_const( zones ) )
+      for ( const auto &part : polygons( zone ) )
+        for ( const auto &ring : part.asPolygon() )
+        {
+          const int count = ring.size() - 1;
+          for ( int j = 0; j < count; ++j )
+          {
+            const int k = ids.value( ring[j] );
+            if ( fixed[k] )
+              continue;
+            const auto &a = targets[ids.value( ring[( j + count - 1 ) % count] )];
+            const auto &b = targets[ids.value( ring[j + 1] )];
+            const double u = targets[k].distance( a ), v = targets[k].distance( b );
+            if ( std::min( u, v ) > 1e-7 && std::abs( std::abs( u - v ) - a.distance( b ) ) < 1e-7 )
+              targets[k] = u < v ? a : b;
+          }
+        }
+    // Distinct junctions projected onto the same intersection must reuse
+    // the exact same doubles before duplicate vertices are dropped.
+    std::map<std::pair<qint64, qint64>, QgsPointXY> intersections;
+    for ( auto &p : targets )
+    {
+      const auto key = std::make_pair( std::llround( p.x() * 1e8 ), std::llround( p.y() * 1e8 ) );
+      p = intersections.emplace( key, p ).first->second;
+    }
+    auto trial = zones;
+    for ( int i = 0; i < trial.size(); ++i )
+    {
+      trial[i].transformVertices( [&]( const QgsPoint &p ) {
+        const int k = ids.value( QgsPointXY( p ) );
+        return QgsPoint( targets[folded[i].value( k, k )] );
+      } );
+      trial[i].removeDuplicateNodes( 1e-7 );
+      if ( trial[i].isEmpty() || !trial[i].isGeosValid()
+           || trial[i].intersection( zones[i] ).area() < 0.86 * std::max( zones[i].area(), trial[i].area() ) )
+        return;
+    }
+    if ( completePartition( mask, trial ) )
+      zones.swap( trial );
+  }
+
+  // Flatten multipart faces for GEOS, then restore the original ownership.
+  void simplifyPartition( QVector<QgsGeometry> &outlines, const QgsGeometry &mask,
+                          const RoofCloud &cloud, const std::function<bool()> &canceled )
+  {
+    auto zones = outlines;
+    absorbFragments( zones, cloud, canceled );
+    if ( canceled() || !completePartition( mask, zones ) )
+      return;
+    outlines = zones;
+#if GEOS_VERSION_MAJOR > 3 || ( GEOS_VERSION_MAJOR == 3 && GEOS_VERSION_MINOR >= 12 )
+    QVector<QgsGeometry> parts;
+    QVector<int> ends;
+    for ( const auto &zone : std::as_const( zones ) )
+    {
+      parts += polygons( zone );
+      ends.append( parts.size() );
+    }
+    const auto coverage = QgsGeometry::collectGeometry( parts );
+    for ( double factor : { 6.0, 5.0, 4.0, 3.0, 2.0 } )
+    {
+      if ( canceled() )
+        return;
+      const auto simplified = coverage.simplifyCoverageVW( std::min( 1.20, factor * cloud.cellSize ), true ).asGeometryCollection();
+      if ( simplified.size() != parts.size() )
+        continue;
+      QVector<QgsGeometry> trial;
+      int from = 0;
+      for ( int end : std::as_const( ends ) )
+      {
+        trial.append( end == from + 1 ? simplified[from] : QgsGeometry::collectGeometry( simplified.mid( from, end - from ) ) );
+        from = end;
+      }
+      bool faithful = true;
+      for ( int i = 0; faithful && i < zones.size(); ++i )
+        faithful = trial[i].intersection( zones[i] ).area() >= 0.90 * std::max( trial[i].area(), zones[i].area() );
+      if ( faithful && completePartition( mask, trial ) )
+      {
+        outlines.swap( trial );
+        // Removing a folded chain can expose one more tip at its base.
+        for ( int pass = 0; pass < 2; ++pass )
+          tidyClippedOutlines( outlines, cloud.cellSize, true );
+        straightenSeams( outlines, mask, cloud.cellSize );
+        tidyClippedOutlines( outlines, cloud.cellSize, true );
+        break;
+      }
+    }
+#endif
+  }
+
+  bool faithfulPartition( const QgsGeometry &mask, const QVector<QgsGeometry> &original, const QVector<QgsGeometry> &fitted )
+  {
+    if ( !completePartition( mask, fitted ) )
+      return false;
+    // Count transferred area only once. Cap the combined effect of all
+    // cleanup stages, even when each individual fit passed its local test.
+    double moved = 0.0;
+    for ( int i = 0; i < fitted.size(); ++i )
+    {
+      const auto common = fitted[i].intersection( original[i] );
+      if ( common.isEmpty() || common.area() < 0.55 * std::max( original[i].area(), fitted[i].area() ) )
+        return false;
+      moved += original[i].area() - common.area();
+    }
+    if ( moved > 0.04 * mask.area() )
+      return false;
+#if GEOS_VERSION_MAJOR > 3 || ( GEOS_VERSION_MAJOR == 3 && GEOS_VERSION_MINOR >= 12 )
+    QVector<QgsGeometry> parts;
+    for ( const auto &outline : fitted )
+      parts += polygons( outline );
+    return QgsGeometry::collectGeometry( parts ).validateCoverage( 0.0 ) == Qgis::CoverageValidityResult::Valid;
+#else
+    return true;
+#endif
+  }
+
+  // Estimate the local trend independently on each side of a simplified seam.
+  // Omit junctions and use well-separated pairs so cell steps and small holes
+  // cannot dominate the slope. Compare residuals after removing each side's bias.
+  bool supportsDirection( const QgsGeometry &shape, const FittedLine &edge, double length,
+                          const FittedLine &direction, double cellSize )
+  {
+    if ( shape.isEmpty() )
+      return false;
+    const FittedLine normal{ edge.center, -edge.y, edge.x };
+    QVector<QgsPointXY> samples;
+    for ( int j = 2; j <= 18; ++j )
+    {
+      const auto p = pointOnLine( edge, length * j / 20.0 );
+      QgsPointXY q;
+      int next = -1;
+      const double d2 = shape.closestSegmentWithContext( p, q, next );
+      if ( d2 >= 0 && d2 <= 25 * cellSize * cellSize )
+        samples.append( q );
+    }
+    if ( samples.size() < 13 )
+      return false;
+    const auto median = []( QVector<double> &values ) {
+      auto middle = values.begin() + values.size() / 2;
+      std::nth_element( values.begin(), middle, values.end() );
+      return *middle;
+    };
+    QVector<double> slopes;
+    for ( int i = 0; i < samples.size(); ++i )
+      for ( int j = i + 1; j < samples.size(); ++j )
+      {
+        const double span = linePosition( edge, samples[j] ) - linePosition( edge, samples[i] );
+        if ( span >= 0.35 * length )
+          slopes.append( ( linePosition( normal, samples[j] ) - linePosition( normal, samples[i] ) ) / span );
+      }
+    if ( slopes.size() < 12 )
+      return false;
+    const double slope = median( slopes );
+    const double scale = std::hypot( 1.0, slope );
+    const FittedLine measured{ edge.center, ( edge.x + slope * normal.x ) / scale, ( edge.y + slope * normal.y ) / scale };
+    if ( std::abs( measured.x * direction.y - measured.y * direction.x ) > 0.087156 ) // 5 degrees
+      return false;
+    const auto residual = [&]( const FittedLine &line ) {
+      QVector<double> offsets;
+      const FittedLine across{ edge.center, -line.y, line.x };
+      for ( const auto &q : std::as_const( samples ) )
+        offsets.append( linePosition( across, q ) );
+      const double bias = median( offsets );
+      for ( double &d : offsets )
+        d = std::abs( d - bias );
+      return median( offsets );
+    };
+    const double error = residual( measured );
+    return error <= cellSize && residual( direction ) <= error + 0.55 * cellSize;
+  }
+
+  // Fit only shared segments. A single coordinate map keeps all copies of a
+  // junction identical, including the third face at a T junction.
+  void refineSeamDirections( QVector<QgsGeometry> &zones, const QVector<QgsGeometry> &original, const QgsGeometry &mask,
+                             const QVector<QgsGeometry> &support, double cellSize,
+                             const std::function<bool()> &canceled )
+  {
+    const auto walls = ringEdges( withoutCollinearCorners( mask.asPolygon().first() ) );
+    if ( walls.isEmpty() || zones.size() < 2 || cellSize <= 0 )
+      return;
+    const auto axis = std::max_element( walls.cbegin(), walls.cend(), []( const auto &a, const auto &b ) {
+      return a.length < b.length;
+    } )->line;
+    const auto boundary = QgsGeometry::fromMultiPolylineXY( mask.asPolygon() );
+    QHash<QgsPointXY, int> ids;
+    QVector<QgsPointXY> points;
+    QVector<bool> fixed;
+    const auto id = [&]( const QgsPointXY &p ) {
+      if ( !ids.contains( p ) )
+      {
+        ids.insert( p, points.size() );
+        points.append( p );
+        fixed.append( boundary.distance( QgsGeometry::fromPointXY( p ) ) <= 1e-7 );
+      }
+      return ids.value( p );
+    };
+    struct Constraint
+    {
+      int a, b;
+      double nx, ny, offset = 0.0;
+    };
+    QVector<Constraint> constraints;
+    std::map<std::pair<int, int>, int> owners;
+    bool changed = false;
+    for ( int i = 0; i < zones.size(); ++i )
+      for ( const auto &part : polygons( zones[i] ) )
+        for ( const auto &ring : part.asPolygon() )
+          for ( int j = 1; j < ring.size(); ++j )
+          {
+            if ( canceled() )
+              return;
+            const int a = id( ring[j - 1] ), b = id( ring[j] );
+            if ( a == b || ( fixed[a] && fixed[b] ) )
+              continue;
+            const auto owner = owners.emplace( std::minmax( a, b ), i );
+            if ( owner.second || owner.first->second == i )
+              continue;
+            const double length = points[a].distance( points[b] );
+            // Keep sub-resolution links rigid. Projecting just their direction
+            // could swap their endpoints and turn a corner inside out.
+            if ( length < 3 * cellSize )
+            {
+              constraints.append( { a, b, 1, 0, points[b].x() - points[a].x() } );
+              constraints.append( { a, b, 0, 1, points[b].y() - points[a].y() } );
+              continue;
+            }
+            const FittedLine edge{ points[a], ( points[b].x() - points[a].x() ) / length,
+                                   ( points[b].y() - points[a].y() ) / length };
+            const auto deviation = [&]( const FittedLine &line ) { return std::abs( edge.x * line.y - edge.y * line.x ); };
+            auto guide = deviation( axis ) < 0.707107 ? axis : FittedLine{ axis.center, -axis.y, axis.x };
+            const double axisDeviation = deviation( guide );
+            // A substantial nearby wall can explain a genuine skew (e.g. a
+            // trapezoidal footprint). Require overlap along the wall as well.
+            if ( axisDeviation > 0.087156 )
+            {
+              const auto mid = pointOnLine( edge, length / 2 );
+              for ( const auto &wall : walls )
+              {
+                const double t = linePosition( wall.line, mid );
+                if ( wall.length >= 0.6 * length && t >= 0 && t <= wall.length
+                     && lineDistance( wall.line, mid ) < 0.6 * length && deviation( wall.line ) < 0.052336
+                     && deviation( wall.line ) < deviation( guide ) )
+                  guide = wall.line;
+              }
+            }
+            const double delta = deviation( guide );
+            if ( length >= 8 * cellSize && delta > 1e-7 && delta <= 0.207912 // 12 degrees
+                 && delta * length <= 5 * cellSize
+                 && supportsDirection( support[i], edge, length, guide, cellSize )
+                 && supportsDirection( support[owner.first->second], edge, length, guide, cellSize ) )
+            {
+              constraints.append( { a, b, -guide.y, guide.x } );
+              changed = true;
+            }
+            else if ( delta < 1e-7 || axisDeviation > 0.207912 || length < 8 * cellSize )
+              constraints.append( { a, b, -edge.y, edge.x } );
+          }
+    if ( !changed )
+      return;
+
+    // Project each endpoint pair onto its common direction, sharing the
+    // displacement unless one end is anchored to the footprint.
+    auto targets = points;
+    for ( int pass = 0; pass < 80; ++pass )
+    {
+      double maximum = 0;
+      for ( const auto &c : std::as_const( constraints ) )
+      {
+        auto &a = targets[c.a];
+        auto &b = targets[c.b];
+        const double error = ( b.x() - a.x() ) * c.nx + ( b.y() - a.y() ) * c.ny - c.offset;
+        maximum = std::max( maximum, std::abs( error ) );
+        const double d = fixed[c.a] || fixed[c.b] ? error : error / 2;
+        if ( !fixed[c.a] )
+          a = QgsPointXY( a.x() + d * c.nx, a.y() + d * c.ny );
+        if ( !fixed[c.b] )
+          b = QgsPointXY( b.x() - d * c.nx, b.y() - d * c.ny );
+      }
+      if ( maximum < 1e-8 )
+        break;
+      if ( pass == 79 || canceled() )
+        return;
+    }
+    for ( int i = 0; i < points.size(); ++i )
+      if ( points[i].distance( targets[i] ) > std::min( 0.75, 3.5 * cellSize ) )
+        return;
+    auto trial = zones;
+    for ( int i = 0; i < trial.size(); ++i )
+    {
+      trial[i].transformVertices( [&]( const QgsPoint &p ) { return QgsPoint( targets[ids.value( QgsPointXY( p ) )] ); } );
+      if ( !trial[i].isGeosValid() || trial[i].intersection( zones[i] ).area() < 0.92 * std::max( trial[i].area(), zones[i].area() ) )
+        return;
+    }
+    if ( faithfulPartition( mask, original, trial ) )
+      zones.swap( trial );
+  }
+
+  struct SeamStep
+  {
+    double split, first, last;
+  };
+
+  // Sample both original contours on the same set of perpendicular sections.
+  // A real step has two sustained levels on BOTH faces. A continuous slope
+  // should fit a free straight line better, even when it is almost diagonal.
+  std::optional<SeamStep> measuredStep( const QgsGeometry &a, const QgsGeometry &b, const FittedLine &axis,
+                                       double start, double end, double rise, double cellSize )
+  {
+    constexpr int count = 64;
+    const double spacing = ( end - start ) / count;
+    const FittedLine normal{ axis.center, -axis.y, axis.x };
+    const auto sample = [&]( const QgsGeometry &shape, bool above ) {
+      std::array<double, count> values;
+      values.fill( std::numeric_limits<double>::quiet_NaN() );
+      for ( const auto &part : polygons( shape ) )
+      {
+        // Interior speckle holes cannot support a new outline.
+        const auto rings = part.asPolygon();
+        if ( rings.isEmpty() )
+          continue;
+        const auto &ring = rings.first();
+        for ( int j = 1; j < ring.size(); ++j )
+        {
+          const double u = linePosition( axis, ring[j - 1] ), v = linePosition( axis, ring[j] );
+          if ( std::abs( v - u ) < 1e-9 || std::max( u, v ) < start || std::min( u, v ) > end )
+            continue;
+          const double h = linePosition( normal, ring[j - 1] ), k = linePosition( normal, ring[j] );
+          for ( int i = 0; i < count; ++i )
+          {
+            const double x = start + ( i + 0.5 ) * spacing;
+            const double t = ( x - u ) / ( v - u );
+            if ( t < 0 || t > 1 )
+              continue;
+            const double y = h + t * ( k - h );
+            // Use facing envelopes, not the crossing nearest the old
+            // diagonal. A notch can cross a section several times.
+            if ( y < std::min( 0.0, rise ) - 3 * cellSize || y > std::max( 0.0, rise ) + 3 * cellSize )
+              continue;
+            if ( !std::isfinite( values[i] ) || ( above ? y < values[i] : y > values[i] ) )
+              values[i] = y;
+          }
+        }
+      }
+      return values;
+    };
+    const auto left = sample( a, true ), right = sample( b, false );
+    struct Profile
+    {
+      double n = 0, x = 0, y = 0, xx = 0, xy = 0, yy = 0;
+      void add( double u, double v )
+      {
+        ++n;
+        x += u;
+        y += v;
+        xx += u * u;
+        xy += u * v;
+        yy += v * v;
+      }
+      double scatter() const { return yy - y * y / n; }
+    };
+    Profile all;
+    Profile sideA, sideB;
+    std::array<bool, count> valid{};
+    for ( int i = 0; i < count; ++i )
+    {
+      const double y = ( left[i] + right[i] ) / 2;
+      if ( !std::isfinite( y ) || std::abs( left[i] - right[i] ) > 4 * cellSize )
+        continue;
+      valid[i] = true;
+      all.add( i, y );
+      sideA.add( i, left[i] );
+      sideB.add( i, right[i] );
+    }
+    if ( all.n < 0.75 * count )
       return {};
+    const auto linearError = []( const Profile &p ) {
+      const double covariance = p.xy - p.x * p.y / p.n;
+      return p.scatter() - covariance * covariance / ( p.xx - p.x * p.x / p.n );
+    };
+    double best = std::min( 0.40 * linearError( all ), all.n * cellSize * cellSize );
+    std::optional<SeamStep> step;
+    for ( int cut = count / 6; cut <= count - count / 6; ++cut )
+    {
+      if ( std::min( cut, count - cut ) * spacing < 4 * cellSize )
+        continue;
+      Profile first, last, a1, a2, b1, b2;
+      for ( int i = 0; i < count; ++i )
+        if ( valid[i] )
+        {
+          ( i < cut ? first : last ).add( i, ( left[i] + right[i] ) / 2 );
+          ( i < cut ? a1 : a2 ).add( i, left[i] );
+          ( i < cut ? b1 : b2 ).add( i, right[i] );
+        }
+      if ( first.n < 0.7 * cut || last.n < 0.7 * ( count - cut ) )
+        continue;
+      const double h = first.y / first.n, k = last.y / last.n;
+      const double error = first.scatter() + last.scatter();
+      if ( error >= best || ( k - h ) * rise <= 0 || std::abs( k - h ) < 4 * cellSize
+           || a1.scatter() + a2.scatter() >= linearError( sideA ) || b1.scatter() + b2.scatter() >= linearError( sideB )
+           || std::max( std::abs( h ), std::abs( k - rise ) ) > 3 * cellSize )
+        continue;
+      best = error;
+      int lo = cut, hi = cut;
+      while ( lo > 0 && !valid[lo - 1] )
+        --lo;
+      while ( hi < count && !valid[hi] )
+        ++hi;
+      step = SeamStep{ start + ( lo + hi ) * 0.5 * spacing, h, k };
+    }
+    return step;
+  }
+
+  struct SeamFit
+  {
+    bool oblique = false;
+    bool restored = false;
+  };
+
+  // Rebuild a lost step after simplification, once per shared edge. Use the
+  // adjoining runs to locate the junctions and carry edits into every ring.
+  void restoreSeamSteps( QVector<QgsGeometry> &zones, const QVector<QgsGeometry> &original, const QgsGeometry &mask,
+                         const QVector<QgsGeometry> &support, double cellSize, const std::function<bool()> &canceled, SeamFit &fit )
+  {
+    const auto walls = ringEdges( withoutCollinearCorners( mask.asPolygon().first() ) );
+    if ( walls.isEmpty() || cellSize <= 0 || std::any_of( zones.cbegin(), zones.cend(), []( const auto &g ) { return g.isEmpty(); } ) )
+      return;
+    const auto main = std::max_element( walls.cbegin(), walls.cend(), []( const auto &a, const auto &b ) {
+      return a.length < b.length;
+    } )->line;
+    const auto boundary = QgsGeometry::fromMultiPolylineXY( mask.asPolygon() );
+    const auto anchored = [&]( const QgsPointXY &p ) { return boundary.distance( QgsGeometry::fromPointXY( p ) ) <= 1e-7; };
+    using Edge = QPair<QgsPointXY, QgsPointXY>;
+    QHash<Edge, int> owners;
+    QHash<QgsPointXY, QgsPolylineXY> neighbors;
+    QVector<Edge> seams;
+    for ( int i = 0; i < zones.size(); ++i )
+      for ( const auto &part : polygons( zones[i] ) )
+      {
+        const auto rings = part.asPolygon();
+        for ( int r = 0; r < rings.size(); ++r )
+        {
+          const auto &ring = rings[r];
+          const auto edges = ringEdges( ring );
+          if ( edges.isEmpty() )
+            continue;
+          const bool above = ( edges.first().outside > 0 ) == ( r == 0 );
+          for ( int j = 1; j < ring.size(); ++j )
+          {
+            // Traverse each ring with its face on the left, regardless of
+            // input winding. The adjacent face will traverse it in reverse.
+            const auto &a = ring[above ? j - 1 : j], &b = ring[above ? j : j - 1];
+            if ( owners.contains( { b, a } ) )
+              seams.append( { a, b } );
+            else
+            {
+              neighbors[a].append( b );
+              neighbors[b].append( a );
+            }
+            owners.insert( { a, b }, i );
+          }
+        }
+      }
+    QSet<QgsPointXY> edited;
+    for ( const auto &seam : std::as_const( seams ) )
+    {
+      if ( canceled() )
+        return;
+      const auto &a = seam.first, &b = seam.second;
+      const double along = linePosition( main, b ) - linePosition( main, a );
+      const double across = main.x * ( b.y() - a.y() ) - main.y * ( b.x() - a.x() );
+      FittedLine axis = std::abs( along ) >= std::abs( across ) ? FittedLine{ a, main.x, main.y } : FittedLine{ a, -main.y, main.x };
+      if ( linePosition( axis, b ) < 0 )
+      {
+        axis.x = -axis.x;
+        axis.y = -axis.y;
+      }
+      const FittedLine normal{ a, -axis.y, axis.x };
+      const double length = linePosition( axis, b ), rise = linePosition( normal, b );
+      if ( length < 9 * cellSize || std::abs( rise ) < 4 * cellSize || std::abs( rise ) < 0.20 * length
+           || anchored( a ) || anchored( b ) || edited.contains( a ) || edited.contains( b ) )
+        continue;
+      const int one = owners.value( seam ), two = owners.value( { b, a } );
+      if ( one == two || support[one].isEmpty() || support[two].isEmpty() )
+        continue;
+      fit.oblique = true;
+
+      // A diagonal shortcut can also pull a T junction into the middle of
+      // the first plateau. Extend to the side edge, never past the next node.
+      QHash<QgsPointXY, QgsPointXY> moves;
+      QSet<QgsPointXY> removed;
+      const auto point = [&]( double x, double y ) { return pointOnLine( FittedLine{ pointOnLine( axis, x ), normal.x, normal.y }, y ); };
+      const auto endPosition = [&]( const QgsPointXY &p, const QgsPointXY &other, int sign ) {
+        const double x = linePosition( axis, p ), y = linePosition( normal, p );
+        if ( neighbors.value( p ).size() != 3 )
+          return x;
+        for ( const auto &q : neighbors.value( p ) )
+        {
+          const double dx = linePosition( axis, q ) - x, dy = linePosition( normal, q ) - y;
+          if ( q == other || sign * dx <= 0 || std::abs( dx ) > 0.85 * std::abs( dy ) || std::abs( dx ) > 0.5 * length )
+            continue;
+          const double side = x + dx;
+          const auto adjacent = neighbors.value( q );
+          // Simplification may pull a T junction well into the step. Only
+          // extend farther if a sustained run beyond q confirms the side
+          // direction (within five degrees). Keep genuine diagonal hips.
+          if ( std::abs( dx ) > 0.65 * std::abs( dy ) || std::abs( dx ) > 0.4 * length )
+          {
+            const auto continuesSide = [&]( const QgsPointXY &r ) {
+              const double run = linePosition( normal, r ) - linePosition( normal, q );
+              return run * dy > 0 && std::abs( run ) >= 4 * cellSize
+                     && std::abs( linePosition( axis, r ) - side ) <= 0.08749 * std::abs( run );
+            };
+            if ( std::none_of( adjacent.cbegin(), adjacent.cend(), continuesSide ) )
+              continue;
+          }
+          // A shallow kink in the continuation may now be redundant.
+          for ( const auto &r : adjacent )
+          {
+            const auto links = neighbors.value( r );
+            if ( r == p || links.size() != 2 || anchored( r ) || anchored( q ) )
+              continue;
+            const auto &s = links.first() == q ? links.last() : links.first();
+            const double end = linePosition( axis, s );
+            if ( ( linePosition( normal, r ) - linePosition( normal, q ) ) * dy <= 0
+                 || ( linePosition( normal, s ) - linePosition( normal, r ) ) * dy <= 0
+                 || std::abs( end - side ) > 2.5 * cellSize || std::abs( linePosition( axis, r ) - end ) > 3 * cellSize
+                 || std::abs( end - x ) > 0.45 * length )
+              continue;
+            moves.insert( q, point( end, linePosition( normal, q ) ) );
+            removed.insert( r );
+            return end;
+          }
+          return side;
+        }
+        return x;
+      };
+      double start = endPosition( a, b, -1 ), end = endPosition( b, a, 1 );
+      auto step = measuredStep( support[one], support[two], axis, start, end, rise, cellSize );
+      // A neighboring run may continue past the supported part of the
+      // seam. Recheck the actual shared interval without moving its ends
+      // along the axis or retaining any edits from the rejected extension.
+      if ( !step && ( start < -cellSize || end > length + cellSize ) )
+      {
+        moves.clear();
+        removed.clear();
+        start = 0.0;
+        end = length;
+        step = measuredStep( support[one], support[two], axis, start, end, rise, cellSize );
+      }
+      if ( !step )
+        continue;
+      const auto join = [&]( const QgsPointXY &p, double x, double &y ) {
+        // Keep the continuation parallel without pushing the neighboring
+        // seam more than two cells away from its previous position.
+        const double base = linePosition( normal, p );
+        const auto links = neighbors.value( p );
+        for ( const auto &q : links )
+          if ( std::abs( linePosition( normal, q ) - base ) < 1e-7 )
+          {
+            const double limit = anchored( q ) ? 0 : 2 * cellSize;
+            y = base + std::clamp( y - base, -limit, limit );
+          }
+        // Slide a crossing along a continuous side instead of bending it.
+        if ( links.size() == 4 )
+        {
+          QgsPolylineXY sides;
+          for ( const auto &q : links )
+            if ( q != a && q != b && std::abs( linePosition( normal, q ) - base ) > 1e-7 )
+              sides.append( q );
+          if ( sides.size() == 2 )
+          {
+            const double u = linePosition( normal, sides[0] ), v = linePosition( normal, sides[1] );
+            if ( ( u - y ) * ( v - y ) < 0 )
+            {
+              const double dx = linePosition( axis, sides[1] ) - linePosition( axis, sides[0] );
+              const double at = linePosition( axis, sides[0] ) + dx * ( y - u ) / ( v - u );
+              if ( std::abs( at - x ) <= cellSize )
+                x = at;
+            }
+          }
+        }
+        moves.insert( p, point( x, y ) );
+        for ( const auto &q : links )
+          if ( std::abs( linePosition( normal, q ) - base ) < 1e-7 && !anchored( q ) )
+            moves.insert( q, point( linePosition( axis, q ), y ) );
+      };
+      join( a, start, step->first );
+      join( b, end, step->last );
+      if ( std::any_of( moves.keyBegin(), moves.keyEnd(), [&]( const QgsPointXY &p ) { return edited.contains( p ); } )
+           || std::any_of( removed.cbegin(), removed.cend(), [&]( const QgsPointXY &p ) { return edited.contains( p ); } ) )
+        continue;
+      const auto c = point( step->split, step->first ), d = point( step->split, step->last );
+      auto trial = zones;
+      int inserted = 0;
+      for ( int i = 0; i < trial.size(); ++i )
+      {
+        const bool multi = zones[i].isMultipart();
+        auto parts = multi ? zones[i].asMultiPolygon() : QgsMultiPolygonXY{ zones[i].asPolygon() };
+        for ( auto &part : parts )
+          for ( auto &ring : part )
+          {
+            QgsPolylineXY path;
+            for ( int j = 1; j < ring.size(); ++j )
+            {
+              const auto &u = ring[j - 1], &v = ring[j];
+              if ( !removed.contains( u ) )
+                path.append( moves.value( u, u ) );
+              if ( ( u == a && v == b ) || ( u == b && v == a ) )
+              {
+                path.append( u == a ? c : d );
+                path.append( u == a ? d : c );
+                ++inserted;
+              }
+            }
+            if ( path.size() < 3 )
+              return;
+            path.append( path.first() );
+            ring.swap( path );
+          }
+        trial[i] = multi ? QgsGeometry::fromMultiPolygonXY( parts ) : QgsGeometry::fromPolygonXY( parts.first() );
+      }
+      if ( inserted != 2 || canceled() || !faithfulPartition( mask, original, trial ) )
+        continue;
+      const auto improves = [&]( int i ) {
+        const auto before = zones[i].symDifference( support[i] ), after = trial[i].symDifference( support[i] );
+        return !before.isNull() && !after.isNull() && after.area() < before.area();
+      };
+      if ( !improves( one ) || !improves( two ) )
+        continue;
+      zones.swap( trial );
+      fit.restored = true;
+      edited.unite( removed );
+      for ( auto it = moves.cbegin(); it != moves.cend(); ++it )
+        edited.insert( it.key() );
+    }
+  }
+
+  QVector<RoofRegions::Region> fitDrawingRegions( const QgsGeometry &footprint, const RoofCloud &cloud,
+                                                 const QVector<Surface> &surfaces, QVector<SurfaceGroup> &groups,
+                                                 const std::function<bool()> &canceled, RoofRegions::Diagnostics *diagnostics,
+                                                 SeamFit &fit )
+  {
     const auto components = polygons( footprint );
-    auto candidates = groupCandidates( groups, surfaces, footprint, components, cloud.cellSize, canceled );
-    decomposeOverlappingRegions( candidates, groups, surfaces, footprint, components, cloud.cellSize, canceled );
-    if ( canceled() )
-      return {};
-    const OcclusionEvidence evidence( cloud, canceled );
-    alignRegionBoundaries( candidates, components, cloud.cellSize, canceled, &evidence );
-    matchEnclosedSeams( candidates, components, cloud.cellSize, canceled );
+    QSet<int> insets;
+    auto candidates = groupCandidates( groups, surfaces, footprint, components, cloud.cellSize, insets, canceled );
+    if ( !candidates.isEmpty() )
+    {
+      decomposeOverlappingRegions( candidates, groups, surfaces, footprint, components, insets, cloud.cellSize, canceled );
+      if ( canceled() )
+        return {};
+      const OcclusionEvidence evidence( cloud, canceled );
+      alignRegionBoundaries( candidates, components, cloud.cellSize, canceled, &evidence );
+      matchEnclosedSeams( candidates, components, cloud.cellSize, canceled );
+    }
     if ( canceled() )
       return {};
 
@@ -3852,27 +5259,172 @@ namespace
       }
       diagnostics->separateConnections = std::move( separate );
     }
+    QHash<int, QgsGeometry> groupShapes;
+    for ( const auto &group : std::as_const( groups ) )
+      groupShapes.insert( group.id, group.shape );
     QVector<RoofRegions::Region> result;
-    for ( auto &candidate : candidates )
+    for ( int component = 0; component < components.size(); ++component )
     {
+      QVector<std::pair<double, RegionCandidate *>> faces;
+      bool frustumOnly = true;
+      for ( auto &candidate : candidates )
+      {
+        if ( candidate.component != component || frustumSides.contains( candidate.groupId ) )
+          continue;
+        frustumOnly &= exportedFrustumTops.contains( candidate.groupId );
+        faces.append( { candidate.region.geometry.removeInteriorRings().area(), &candidate } );
+      }
+      if ( faces.isEmpty() )
+        continue;
+      const auto &mask = components[component];
+      std::stable_sort( faces.begin(), faces.end(), []( const auto &a, const auto &b ) {
+        return a.first < b.first;
+      } );
+      QVector<QgsGeometry> outlines;
+      for ( const auto &face : std::as_const( faces ) )
+        outlines.append( face.second->region.geometry );
+      // Only explicitly inset surfaces can leave the surrounding roof to the
+      // base model. Ordinary partitions must cover the complete footprint.
+      const bool insetOnly = frustumOnly || insets.contains( component ) || ( faces.size() == 1 && faces.first().first < 0.50 * mask.area() );
+      if ( !fitSharedOutlines( mask, outlines, cloud.cellSize, insetOnly, canceled ) )
+        continue;
+      const auto original = outlines;
+      if ( !insetOnly && std::none_of( outlines.cbegin(), outlines.cend(), []( const auto &g ) { return g.isEmpty(); } )
+           && noisyPartition( outlines, cloud.cellSize ) )
+      {
+        for ( int i = 0; i < faces.size(); ++i )
+        {
+          const auto &face = faces[i];
+          if ( outlines[i].constGet()->nCoordinates() > 32 && face.first < 0.01 * mask.area()
+               && std::any_of( faces.cbegin(), faces.cend(), [&]( const auto &other ) {
+                    return other.second->groupId == face.second->groupId && other.first > 10 * face.first;
+                  } ) )
+            fitDetachedPatch( *face.second, outlines, i, cloud, canceled );
+        }
+        simplifyPartition( outlines, mask, cloud, canceled );
+        if ( !faithfulPartition( mask, original, outlines ) )
+          outlines = original;
+      }
+      if ( !insetOnly && outlines.size() > 1 && !canceled() )
+      {
+        QVector<QgsGeometry> support;
+        for ( const auto &face : std::as_const( faces ) )
+          support.append( groupShapes.value( face.second->groupId ) );
+        refineSeamDirections( outlines, original, mask, support, cloud.cellSize, canceled );
+        restoreSeamSteps( outlines, original, mask, support, cloud.cellSize, canceled, fit );
+      }
       if ( canceled() )
         return {};
-      if ( frustumSides.contains( candidate.groupId ) )
-        continue;
-      result.append( std::move( candidate.region ) );
+      for ( int i = 0; i < faces.size(); ++i )
+      {
+        if ( outlines[i].isEmpty() )
+          continue;
+        auto &region = faces[i].second->region;
+        region.wholeSupport = region.entireFootprint || region.geometry.isGeosEqual( footprint );
+        region.geometry = outlines[i];
+        region.entireFootprint = region.geometry.isGeosEqual( footprint );
+        result.append( std::move( region ) );
+      }
     }
-    // The smaller regions stay accessible when footprints overlap in the editor.
-    std::stable_sort( result.begin(), result.end(), []( const RoofRegions::Region &a, const RoofRegions::Region &b ) {
-      return a.geometry.area() < b.geometry.area();
-    } );
-    if ( diagnostics )
-      for ( const auto &region : std::as_const( result ) )
-        diagnostics->drawingRegions.append( region.geometry );
     return result;
+  }
+
+  // A collapsed short edge can hide a step or make a projection fold back.
+  // Retry only the drawing stage with a 0.1 mm working mask. A diagonal is
+  // replaced only when both original groups support a step and the complete
+  // partition still passes the area and topology checks.
+  void retrySeamProjection( QVector<RoofRegions::Region> &regions, const QgsGeometry &footprint, const RoofCloud &cloud,
+                            const QVector<Surface> &surfaces, QVector<SurfaceGroup> &groups, const std::function<bool()> &canceled )
+  {
+    constexpr double precision = 1e-4;
+    QVector<QgsGeometry> original;
+    for ( const auto &region : std::as_const( regions ) )
+      original.append( region.geometry );
+    if ( regions.size() < 2 || !completePartition( footprint, original ) )
+      return;
+
+    auto mask = footprint;
+    mask.transformVertices( []( QgsPoint p ) {
+      constexpr double scale = 1.0 / precision;
+      p.setX( std::round( p.x() * scale ) / scale );
+      p.setY( std::round( p.y() * scale ) / scale );
+      return p;
+    } );
+    if ( !mask.isGeosValid() || canceled() )
+      return;
+    SeamFit retry;
+    const auto fitted = fitDrawingRegions( mask, cloud, surfaces, groups, canceled, nullptr, retry );
+    if ( !retry.restored || fitted.size() != regions.size() || canceled() )
+      return;
+
+    // Return each wall contact to the source ring, including courtyard edges.
+    const auto restore = [&]( const QgsPoint &p ) {
+      const QgsPointXY xy( p );
+      int at, before, after;
+      double distance2;
+      const auto corner = footprint.closestVertex( xy, at, before, after, distance2 );
+      if ( at >= 0 && distance2 <= precision * precision )
+        return QgsPoint( corner );
+      QgsPointXY projected;
+      const double d2 = footprint.closestSegmentWithContext( xy, projected, after, nullptr, 0.0 );
+      return d2 >= 0 && d2 <= precision * precision ? QgsPoint( projected ) : p;
+    };
+    QVector<QgsGeometry> trial;
+    for ( int i = 0; i < fitted.size(); ++i )
+    {
+      if ( fitted[i].height != regions[i].height || canceled() )
+        return;
+      trial.append( fitted[i].geometry );
+      trial.last().transformVertices( restore );
+    }
+    if ( faithfulPartition( footprint, original, trial ) )
+      for ( int i = 0; i < regions.size(); ++i )
+        regions[i].geometry = trial[i];
   }
 }
 
-QVector<RoofRegions::Region> RoofRegions::detect( const QgsGeometry &footprint, const QVector<BuildingRoof::RoofSample> &samples,
+bool RoofRegions::partition( const QgsGeometry &footprint, QVector<QgsGeometry> &outlines )
+{
+  if ( outlines.isEmpty() )
+    return true;
+  if ( footprint.isEmpty() || !footprint.isGeosValid() )
+    return false;
+
+  // Preview and save often receive the same fitted partition. Avoid cutting
+  // shared vertices again at the limit of projected-coordinate precision.
+  if ( completePartition( footprint, outlines ) )
+    return true;
+
+  QgsGeometry remaining = footprint;
+  QVector<QgsGeometry> result( outlines.size() );
+  for ( int i = 0; i < outlines.size() && !remaining.isEmpty(); ++i )
+  {
+    const auto &outline = outlines[i];
+    if ( outline.isEmpty() || !outline.isGeosValid() )
+      return false;
+    auto part = remaining.contains( outline ) ? outline : remaining.intersection( outline );
+    if ( part.isNull() )
+      return false;
+    if ( part.type() == Qgis::GeometryType::Unknown )
+      part.convertGeometryCollectionToSubclass( Qgis::GeometryType::Polygon );
+    if ( part.isEmpty() || part.type() != Qgis::GeometryType::Polygon || part.area() <= 0.0 )
+      continue;
+    if ( !part.isGeosValid() )
+      return false;
+    result[i] = part;
+    if ( i + 1 < outlines.size() )
+    {
+      remaining = remaining.difference( part );
+      if ( remaining.isNull() || !remaining.isGeosValid() )
+        return false;
+    }
+  }
+  // Work on a copy so a failed overlay never leaves a partially clipped selection.
+  outlines.swap( result );
+  return true;
+}
+
+QVector<RoofRegions::Region> RoofRegions::detect( const QgsGeometry &sourceFootprint, const QVector<BuildingRoof::RoofSample> &samples,
                                                  const std::function<bool()> &canceled, Diagnostics *diagnostics )
 {
   if ( diagnostics )
@@ -3880,8 +5432,9 @@ QVector<RoofRegions::Region> RoofRegions::detect( const QgsGeometry &footprint, 
     *diagnostics = {};
     diagnostics->croppedPoints = samples.size();
   }
-  if ( samples.size() < 7 || footprint.isEmpty() || footprint.area() <= 0.0 )
+  if ( samples.size() < 7 || sourceFootprint.isEmpty() || sourceFootprint.area() <= 0.0 )
     return {};
+  const QgsGeometry footprint = orderedDetectionFootprint( sourceFootprint );
   const RoofCloud cloud = filterFacades( footprint, samples, canceled, diagnostics );
   if ( canceled() || cloud.samples.isEmpty() )
     return {};
@@ -3901,5 +5454,20 @@ QVector<RoofRegions::Region> RoofRegions::detect( const QgsGeometry &footprint, 
   recoverRoofPlanePoints( segmentation, cloud, options.planeResidualThreshold, canceled );
   if ( canceled() )
     return {};
-  return drawingRegions( footprint, cloud, std::move( segmentation ), canceled, diagnostics );
+  const auto surfaces = roofSurfaces( cloud, footprint, std::move( segmentation ), canceled, diagnostics ? &diagnostics->ransac : nullptr );
+  if ( canceled() )
+    return {};
+  auto groups = groupSurfacePlanes( surfaces, footprint, cloud, canceled, diagnostics );
+  if ( canceled() )
+    return {};
+  SeamFit fit;
+  auto regions = fitDrawingRegions( footprint, cloud, surfaces, groups, canceled, diagnostics, fit );
+  if ( fit.oblique && !fit.restored && !canceled() )
+    retrySeamProjection( regions, footprint, cloud, surfaces, groups, canceled );
+  if ( canceled() )
+    return {};
+  if ( diagnostics )
+    for ( const auto &region : std::as_const( regions ) )
+      diagnostics->drawingRegions.append( region.geometry );
+  return regions;
 }
